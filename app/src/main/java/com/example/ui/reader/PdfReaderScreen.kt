@@ -1,0 +1,1051 @@
+package com.example.ui.reader
+
+import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.ScreenLockLandscape
+import androidx.compose.material.icons.rounded.ScreenLockPortrait
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.AppSettings
+import com.example.data.model.PdfBookEntity
+import com.example.data.model.ReadingType
+import com.example.data.pdf.PageFlipSoundPlayer
+import com.example.data.pdf.PdfPageEngine
+import com.example.ui.components.ReaderFilterOverlay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+
+private data class SpreadBitmaps(
+    val curLeft: Bitmap? = null,
+    val curRight: Bitmap? = null,
+    val nextLeft: Bitmap? = null,
+    val nextRight: Bitmap? = null,
+    val prevLeft: Bitmap? = null,
+    val prevRight: Bitmap? = null
+)
+
+/**
+ * Fullscreen Flip Book & Vertical PDF Reader Screen.
+ *
+ * Upgraded with:
+ * - True physical open-book double-page curl in Landscape (zero loading flash, pre-cached leaves!).
+ * - Diagonal corner curl in Portrait matching FlipHTML5 video.
+ * - Upright, non-inverted Landscape side toolbar icons matching Portrait order.
+ * - Fast animated `<` / `>` turns from the keyboard-aware `5/8` clear-on-tap jump box.
+ * - Gentle Drive-style Zoom (`1.35x` initial tap, fluid `1.0x..4.5x` pinch/pan).
+ * - Single draggable pointed Bookmark ribbon with orange→red shaking delete circle & DB persistence.
+ */
+@Composable
+fun PdfReaderScreen(
+    book: PdfBookEntity,
+    settings: AppSettings,
+    pdfPageEngine: PdfPageEngine,
+    soundPlayer: PageFlipSoundPlayer,
+    onSaveAndExit: (lastPage: Int) -> Unit,
+    onSaveProgress: (lastPage: Int) -> Unit,
+    onSaveBookmark: (page: Int?, x: Float, y: Float) -> Unit,
+    onSoundToggle: (Boolean) -> Unit,
+    onLandscapeToggle: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val totalPages = book.pageCount.coerceAtLeast(1)
+    val isBookMode = settings.readingType == ReadingType.BOOK
+
+    var isLandscape by remember(book.id, isBookMode) {
+        mutableStateOf(isBookMode && settings.isReaderLandscape)
+    }
+
+    var currentPage by remember(book.id) {
+        mutableIntStateOf(book.lastPage.coerceIn(1, totalPages))
+    }
+
+    // Persisted single draggable bookmark state (only 1 active bookmark per PDF!)
+    var bookmarkPage by remember(book.id) { mutableStateOf(book.bookmarkPage) }
+    var bookmarkX by remember(book.id) { mutableStateOf(book.bookmarkX) }
+    var bookmarkY by remember(book.id) { mutableStateOf(book.bookmarkY) }
+
+    // Portrait <-> Landscape exact page mapping
+    var landscapeEntryPage by remember(book.id) { mutableIntStateOf(currentPage) }
+    var didFlipInLandscape by remember(book.id) { mutableStateOf(false) }
+
+    // Overlay / tool state
+    var showThumbnails by remember { mutableStateOf(false) }
+    var showScrubber by remember { mutableStateOf(false) }
+    var isZoomMode by remember { mutableStateOf(false) }
+    var isTextSelectMode by remember { mutableStateOf(false) }
+    var zoomScale by remember { mutableStateOf(1.0f) } // Stays 1.0x until user pinches with 2 fingers!
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var flipSeq by remember { mutableLongStateOf(0L) }
+    var externalFlipCmd by remember { mutableStateOf<FlipCommand?>(null) }
+
+    val verticalListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (currentPage - 1).coerceAtLeast(0)
+    )
+    val bottomMostVisiblePage by remember {
+        derivedStateOf {
+            val info = verticalListState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            (lastVisible + 1).coerceIn(1, totalPages)
+        }
+    }
+
+    LaunchedEffect(bottomMostVisiblePage, isBookMode) {
+        if (!isBookMode) currentPage = bottomMostVisiblePage
+    }
+
+    DisposableEffect(isLandscape, isBookMode) {
+        activity?.requestedOrientation = if (isBookMode && isLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    // Even page ALWAYS on LEFT, Odd page ALWAYS on RIGHT!
+    fun spreadPairFor(anchor: Int): Pair<Int?, Int?> {
+        val safe = anchor.coerceIn(1, totalPages)
+        return if (safe % 2 == 0) {
+            safe to (safe + 1).takeIf { it <= totalPages }
+        } else {
+            (safe - 1).takeIf { it >= 1 } to safe
+        }
+    }
+
+    val currentSpread = spreadPairFor(currentPage)
+    val canGoPrevSpread = (currentSpread.first ?: 1) > 1
+    val canGoNextSpread = (currentSpread.second ?: currentSpread.first ?: 1) < totalPages
+
+    fun stepSpread(delta: Int) {
+        val (curLeft, curRight) = spreadPairFor(currentPage)
+        if (delta > 0 && canGoNextSpread) {
+            val nextEven = (curLeft ?: 0) + 2
+            currentPage = if (nextEven in 2..totalPages) nextEven else ((curRight ?: 1) + 2).coerceAtMost(totalPages)
+            didFlipInLandscape = true
+        } else if (delta < 0 && canGoPrevSpread) {
+            val prevEven = (curLeft ?: 2) - 2
+            currentPage = if (prevEven >= 2) prevEven else 1
+            didFlipInLandscape = true
+        }
+    }
+
+    fun toggleLandscapeMode() {
+        if (!isLandscape) {
+            landscapeEntryPage = currentPage
+            didFlipInLandscape = false
+            isLandscape = true
+            isZoomMode = false
+            isTextSelectMode = false
+            zoomScale = 1.0f
+            panOffset = Offset.Zero
+            onLandscapeToggle(true)
+        } else {
+            currentPage = if (didFlipInLandscape) {
+                val (leftEven, rightOdd) = spreadPairFor(currentPage)
+                leftEven ?: rightOdd ?: 1
+            } else {
+                landscapeEntryPage.coerceIn(1, totalPages)
+            }
+            isLandscape = false
+            isZoomMode = false
+            isTextSelectMode = false
+            zoomScale = 1.0f
+            panOffset = Offset.Zero
+            onLandscapeToggle(false)
+        }
+    }
+
+    fun placeOrReplaceBookmarkOnCurrentPage() {
+        val targetPage = if (!isBookMode) bottomMostVisiblePage else currentPage
+        // New bookmark on another page automatically replaces old bookmark!
+        bookmarkPage = targetPage
+        bookmarkX = 0.5f
+        bookmarkY = 0.45f
+        onSaveBookmark(targetPage, 0.5f, 0.45f)
+    }
+
+    fun deleteActiveBookmark() {
+        bookmarkPage = null
+        onSaveBookmark(null, 0.5f, 0.5f)
+    }
+
+    fun exitAndSave() {
+        val pageToSave = if (!isBookMode) {
+            bottomMostVisiblePage
+        } else if (isLandscape && didFlipInLandscape) {
+            val (leftEven, rightOdd) = spreadPairFor(currentPage)
+            leftEven ?: rightOdd ?: 1
+        } else {
+            currentPage
+        }
+        onSaveAndExit(pageToSave.coerceIn(1, totalPages))
+    }
+
+    DisposableEffect(book.id) {
+        onDispose {
+            val pageToSave = if (!isBookMode) bottomMostVisiblePage else currentPage
+            onSaveProgress(pageToSave.coerceIn(1, totalPages))
+        }
+    }
+
+    BackHandler {
+        when {
+            showThumbnails -> showThumbnails = false
+            showScrubber -> showScrubber = false
+            isTextSelectMode -> isTextSelectMode = false
+            isZoomMode -> {
+                isZoomMode = false
+                zoomScale = 1f
+                panOffset = Offset.Zero
+            }
+            else -> exitAndSave()
+        }
+    }
+
+    // Parallel pre-render of current + adjacent pages/spreads so flipping NEVER flashes blank!
+    val portraitBitmaps by produceState<Triple<Bitmap?, Bitmap?, Bitmap?>?>(
+        initialValue = null,
+        key1 = book.fileName,
+        key2 = currentPage,
+        key3 = isLandscape
+    ) {
+        if (!isBookMode || isLandscape) return@produceState
+        value = coroutineScope {
+            val curD = async { pdfPageEngine.renderPage(book.fileName, currentPage, targetWidth = 1080) }
+            val prevD = async {
+                if (currentPage > 1) pdfPageEngine.renderPage(book.fileName, currentPage - 1, targetWidth = 1080) else null
+            }
+            val nextD = async {
+                if (currentPage < totalPages) pdfPageEngine.renderPage(book.fileName, currentPage + 1, targetWidth = 1080) else null
+            }
+            Triple(prevD.await(), curD.await(), nextD.await())
+        }
+    }
+
+    val spreadBitmaps by produceState(
+        initialValue = SpreadBitmaps(),
+        key1 = book.fileName,
+        key2 = currentSpread,
+        key3 = isLandscape
+    ) {
+        if (!isBookMode || !isLandscape) return@produceState
+        value = coroutineScope {
+            val nextAnchor = ((currentSpread.first ?: 0) + 2).coerceAtMost(totalPages)
+            val nextPair = if (canGoNextSpread) spreadPairFor(nextAnchor) else null
+            val prevAnchor = ((currentSpread.first ?: 2) - 2).coerceAtLeast(1)
+            val prevPair = if (canGoPrevSpread) spreadPairFor(prevAnchor) else null
+
+            val cL = async { currentSpread.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+            val cR = async { currentSpread.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+            val nL = async { nextPair?.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+            val nR = async { nextPair?.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+            val pL = async { prevPair?.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+            val pR = async { prevPair?.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+
+            SpreadBitmaps(
+                curLeft = cL.await(),
+                curRight = cR.await(),
+                nextLeft = nL.await(),
+                nextRight = nR.await(),
+                prevLeft = pL.await(),
+                prevRight = pR.await()
+            )
+        }
+    }
+
+    val isBookmarkVisibleHere = bookmarkPage != null && (
+        if (!isLandscape || !isBookMode) bookmarkPage == currentPage
+        else bookmarkPage == currentSpread.first || bookmarkPage == currentSpread.second
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF14171F))
+    ) {
+        if (!isBookMode) {
+            // === VERTICAL MODE ===
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                ReaderTopSaveBar(
+                    currentPage = bottomMostVisiblePage,
+                    totalPages = totalPages,
+                    onSaveClick = ::exitAndSave
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    LazyColumn(
+                        state = verticalListState,
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(items = (1..totalPages).toList(), key = { it }) { pageNum ->
+                            VerticalPdfPageItem(
+                                fileName = book.fileName,
+                                pageNumber = pageNum,
+                                pdfPageEngine = pdfPageEngine
+                            )
+                        }
+                    }
+
+                    ReaderFilterOverlay(
+                        dimLightLevel = settings.dimLightLevel,
+                        eyeCareLevel = settings.eyeCareLevel,
+                        modifier = Modifier.matchParentSize()
+                    )
+
+                    if (isBookmarkVisibleHere) {
+                        DraggableBookmarkOverlay(
+                            normX = bookmarkX,
+                            normY = bookmarkY,
+                            onPositionSaved = { x, y ->
+                                bookmarkX = x
+                                bookmarkY = y
+                                onSaveBookmark(bookmarkPage, x, y)
+                            },
+                            onDeleted = ::deleteActiveBookmark
+                        )
+                    }
+
+                    if (isTextSelectMode) {
+                        val verticalBmp by produceState<Bitmap?>(initialValue = null, book.fileName, bottomMostVisiblePage) {
+                            value = pdfPageEngine.renderPage(book.fileName, bottomMostVisiblePage, targetWidth = 1080)
+                        }
+                        TextSelectionOverlay(
+                            fileName = book.fileName,
+                            leftPage = bottomMostVisiblePage,
+                            leftBitmap = verticalBmp,
+                            rightPage = null,
+                            rightBitmap = null,
+                            isSpread = false,
+                            pdfPageEngine = pdfPageEngine,
+                            onClose = { isTextSelectMode = false }
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showScrubber,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                    ) {
+                        ScrubberJumpPanel(
+                            fileName = book.fileName,
+                            currentPage = bottomMostVisiblePage,
+                            totalPages = totalPages,
+                            pdfPageEngine = pdfPageEngine,
+                            onJumpToPage = { target ->
+                                showScrubber = false
+                                currentPage = target
+                            },
+                            onStepAnimated = { delta ->
+                                currentPage = (bottomMostVisiblePage + delta).coerceIn(1, totalPages)
+                            }
+                        )
+                    }
+                }
+
+                // Vertical mode bottom toolbar: Pages + Scrubber + Select Text + Bookmark
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1A1E28))
+                        .padding(horizontal = 24.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.GridView,
+                        label = "Pages",
+                        active = showThumbnails,
+                        testTag = "reader_thumbnails_button",
+                        onClick = { showThumbnails = true }
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.Tune,
+                        label = "Scrubber",
+                        active = showScrubber,
+                        testTag = "reader_scrubber_button",
+                        onClick = {
+                            isTextSelectMode = false
+                            showScrubber = !showScrubber
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.Edit,
+                        label = "Select Text",
+                        active = isTextSelectMode,
+                        testTag = "reader_select_text_button",
+                        onClick = {
+                            isTextSelectMode = !isTextSelectMode
+                            if (isTextSelectMode) showScrubber = false
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = if (isBookmarkVisibleHere) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        label = "Bookmark",
+                        active = isBookmarkVisibleHere,
+                        testTag = "reader_bookmark_button",
+                        onClick = ::placeOrReplaceBookmarkOnCurrentPage
+                    )
+                }
+            }
+
+            LaunchedEffect(currentPage, isBookMode) {
+                if (!isBookMode) {
+                    val idx = (currentPage - 1).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                    if (verticalListState.firstVisibleItemIndex != idx &&
+                        verticalListState.layoutInfo.visibleItemsInfo.none { it.index == idx }
+                    ) {
+                        verticalListState.scrollToItem(idx)
+                    }
+                }
+            }
+        } else if (!isLandscape) {
+            // === PORTRAIT FLIP BOOK MODE ===
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
+                ReaderTopSaveBar(
+                    currentPage = currentPage,
+                    totalPages = totalPages,
+                    onSaveClick = ::exitAndSave
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    val triple = portraitBitmaps
+                    FlipBookCanvas(
+                        currentBitmap = triple?.second,
+                        prevBitmap = triple?.first,
+                        nextBitmap = triple?.third,
+                        canGoNext = currentPage < totalPages,
+                        canGoPrev = currentPage > 1,
+                        isZoomMode = isZoomMode,
+                        zoomScale = zoomScale,
+                        panOffset = panOffset,
+                        externalFlipCommand = externalFlipCmd,
+                        onZoomPanChange = { s, o ->
+                            zoomScale = s
+                            panOffset = o
+                        },
+                        onFlipStarted = { forward ->
+                            if (settings.isSoundEnabled) soundPlayer.playFlip(forward)
+                        },
+                        onFlipNextComplete = {
+                            if (currentPage < totalPages) currentPage++
+                        },
+                        onFlipPrevComplete = {
+                            if (currentPage > 1) currentPage--
+                        },
+                        onSingleTapCenter = {
+                            if (showScrubber) showScrubber = false
+                        },
+                        pageKey = "p_${book.id}_$currentPage"
+                    )
+
+                    if (triple?.second == null) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+
+                    ReaderFilterOverlay(
+                        dimLightLevel = settings.dimLightLevel,
+                        eyeCareLevel = settings.eyeCareLevel,
+                        modifier = Modifier.matchParentSize()
+                    )
+
+                    if (isBookmarkVisibleHere) {
+                        DraggableBookmarkOverlay(
+                            normX = bookmarkX,
+                            normY = bookmarkY,
+                            onPositionSaved = { x, y ->
+                                bookmarkX = x
+                                bookmarkY = y
+                                onSaveBookmark(bookmarkPage, x, y)
+                            },
+                            onDeleted = ::deleteActiveBookmark
+                        )
+                    }
+
+                    if (isTextSelectMode) {
+                        TextSelectionOverlay(
+                            fileName = book.fileName,
+                            leftPage = currentPage,
+                            leftBitmap = triple?.second,
+                            rightPage = null,
+                            rightBitmap = null,
+                            isSpread = false,
+                            pdfPageEngine = pdfPageEngine,
+                            onClose = { isTextSelectMode = false }
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showScrubber,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                    ) {
+                        ScrubberJumpPanel(
+                            fileName = book.fileName,
+                            currentPage = currentPage,
+                            totalPages = totalPages,
+                            pdfPageEngine = pdfPageEngine,
+                            onJumpToPage = { target ->
+                                if (target != currentPage && settings.isSoundEnabled) {
+                                    soundPlayer.playFlip(forward = target > currentPage)
+                                }
+                                currentPage = target
+                            },
+                            onStepAnimated = { delta ->
+                                val canStep = if (delta > 0) currentPage < totalPages else currentPage > 1
+                                if (canStep) {
+                                    flipSeq++
+                                    externalFlipCmd = FlipCommand(flipSeq, forward = delta > 0)
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // Portrait bottom toolbar (exact natural order + Pencil select text!)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1A1E28))
+                        .padding(horizontal = 2.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.GridView,
+                        label = "Pages",
+                        active = showThumbnails,
+                        testTag = "reader_thumbnails_button",
+                        onClick = { showThumbnails = true }
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.Tune,
+                        label = "Scrubber",
+                        active = showScrubber,
+                        testTag = "reader_scrubber_button",
+                        onClick = {
+                            isTextSelectMode = false
+                            showScrubber = !showScrubber
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = if (isZoomMode) Icons.Rounded.ZoomOut else Icons.Rounded.ZoomIn,
+                        label = if (isZoomMode) "Zoom Out" else "Zoom In",
+                        active = isZoomMode,
+                        testTag = "reader_zoom_button",
+                        onClick = {
+                            if (isZoomMode) {
+                                isZoomMode = false
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            } else {
+                                isZoomMode = true
+                                isTextSelectMode = false
+                                zoomScale = 1.0f // Do NOT auto-zoom; user zooms freely with 2 fingers!
+                                panOffset = Offset.Zero
+                                showScrubber = false
+                            }
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.Edit,
+                        label = "Select Text",
+                        active = isTextSelectMode,
+                        testTag = "reader_select_text_button",
+                        onClick = {
+                            isTextSelectMode = !isTextSelectMode
+                            if (isTextSelectMode) {
+                                isZoomMode = false
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                                showScrubber = false
+                            }
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = if (settings.isSoundEnabled) Icons.AutoMirrored.Rounded.VolumeUp
+                        else Icons.AutoMirrored.Rounded.VolumeOff,
+                        label = if (settings.isSoundEnabled) "Sound On" else "Sound Off",
+                        active = settings.isSoundEnabled,
+                        testTag = "reader_sound_button",
+                        onClick = { onSoundToggle(!settings.isSoundEnabled) }
+                    )
+                    ToolbarIconButton(
+                        icon = if (isBookmarkVisibleHere) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        label = "Bookmark",
+                        active = isBookmarkVisibleHere,
+                        testTag = "reader_bookmark_button",
+                        onClick = ::placeOrReplaceBookmarkOnCurrentPage
+                    )
+                    ToolbarIconButton(
+                        icon = Icons.Rounded.ScreenLockLandscape,
+                        label = "Landscape Book",
+                        active = false,
+                        testTag = "reader_landscape_button",
+                        onClick = ::toggleLandscapeMode
+                    )
+                }
+            }
+        } else {
+            // === LANDSCAPE DOUBLE-PAGE OPEN BOOK SPREAD MODE ===
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .navigationBarsPadding()
+            ) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    ) {
+                        SpreadFlipBookCanvas(
+                            curLeft = spreadBitmaps.curLeft,
+                            curRight = spreadBitmaps.curRight,
+                            nextLeft = spreadBitmaps.nextLeft,
+                            nextRight = spreadBitmaps.nextRight,
+                            prevLeft = spreadBitmaps.prevLeft,
+                            prevRight = spreadBitmaps.prevRight,
+                            canGoNext = canGoNextSpread,
+                            canGoPrev = canGoPrevSpread,
+                            isZoomMode = isZoomMode,
+                            zoomScale = zoomScale,
+                            panOffset = panOffset,
+                            externalFlipCommand = externalFlipCmd,
+                            onZoomPanChange = { s, o ->
+                                zoomScale = s
+                                panOffset = o
+                            },
+                            onFlipStarted = { forward ->
+                                if (settings.isSoundEnabled) soundPlayer.playFlip(forward)
+                            },
+                            onFlipNextComplete = { stepSpread(+1) },
+                            onFlipPrevComplete = { stepSpread(-1) },
+                            onSingleTapCenter = {
+                                if (showScrubber) showScrubber = false
+                            },
+                            spreadKey = "ls_${book.id}_${currentSpread.first}_${currentSpread.second}"
+                        )
+
+                        if (spreadBitmaps.curRight == null && spreadBitmaps.curLeft == null) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier.align(Alignment.Center)
+                            )
+                        }
+
+                        ReaderFilterOverlay(
+                            dimLightLevel = settings.dimLightLevel,
+                            eyeCareLevel = settings.eyeCareLevel,
+                            modifier = Modifier.matchParentSize()
+                        )
+
+                        if (isBookmarkVisibleHere) {
+                            DraggableBookmarkOverlay(
+                                normX = bookmarkX,
+                                normY = bookmarkY,
+                                onPositionSaved = { x, y ->
+                                    bookmarkX = x
+                                    bookmarkY = y
+                                    onSaveBookmark(bookmarkPage, x, y)
+                                },
+                                onDeleted = ::deleteActiveBookmark
+                            )
+                        }
+
+                        if (isTextSelectMode) {
+                            TextSelectionOverlay(
+                                fileName = book.fileName,
+                                leftPage = currentSpread.first,
+                                leftBitmap = spreadBitmaps.curLeft,
+                                rightPage = currentSpread.second,
+                                rightBitmap = spreadBitmaps.curRight,
+                                isSpread = true,
+                                pdfPageEngine = pdfPageEngine,
+                                onClose = { isTextSelectMode = false }
+                            )
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showScrubber,
+                            enter = fadeIn() + slideInVertically { it / 2 },
+                            exit = fadeOut() + slideOutVertically { it / 2 },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp, start = 16.dp, end = 16.dp)
+                        ) {
+                            ScrubberJumpPanel(
+                                fileName = book.fileName,
+                                currentPage = currentSpread.first ?: currentSpread.second ?: 1,
+                                totalPages = totalPages,
+                                pdfPageEngine = pdfPageEngine,
+                                onJumpToPage = { target ->
+                                    if (spreadPairFor(target) != currentSpread) {
+                                        didFlipInLandscape = true
+                                        if (settings.isSoundEnabled) soundPlayer.playFlip(forward = target > currentPage)
+                                    }
+                                    currentPage = target
+                                },
+                                onStepAnimated = { delta ->
+                                    val canStep = if (delta > 0) canGoNextSpread else canGoPrevSpread
+                                    if (canStep) {
+                                        flipSeq++
+                                        externalFlipCmd = FlipCommand(flipSeq, forward = delta > 0)
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // Right-side docked toolbar in Landscape — bottom-to-top mirrors portrait naturally without laterally inverting icons!
+                    Column(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(56.dp)
+                            .background(Color(0xFF1A1E28))
+                            .padding(vertical = 2.dp),
+                        verticalArrangement = Arrangement.SpaceEvenly,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        ToolbarIconButton(
+                            icon = Icons.Rounded.ScreenLockPortrait,
+                            label = "Portrait Mode",
+                            active = true,
+                            testTag = "reader_portrait_button",
+                            onClick = ::toggleLandscapeMode
+                        )
+                        ToolbarIconButton(
+                            icon = if (isBookmarkVisibleHere) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                            label = "Bookmark",
+                            active = isBookmarkVisibleHere,
+                            testTag = "reader_bookmark_button",
+                            onClick = ::placeOrReplaceBookmarkOnCurrentPage
+                        )
+                        ToolbarIconButton(
+                            icon = if (settings.isSoundEnabled) Icons.AutoMirrored.Rounded.VolumeUp
+                            else Icons.AutoMirrored.Rounded.VolumeOff,
+                            label = if (settings.isSoundEnabled) "Sound On" else "Sound Off",
+                            active = settings.isSoundEnabled,
+                            testTag = "reader_sound_button",
+                            onClick = { onSoundToggle(!settings.isSoundEnabled) }
+                        )
+                        ToolbarIconButton(
+                            icon = Icons.Rounded.Edit,
+                            label = "Select Text",
+                            active = isTextSelectMode,
+                            testTag = "reader_select_text_button",
+                            onClick = {
+                                isTextSelectMode = !isTextSelectMode
+                                if (isTextSelectMode) {
+                                    isZoomMode = false
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                    showScrubber = false
+                                }
+                            }
+                        )
+                        ToolbarIconButton(
+                            icon = if (isZoomMode) Icons.Rounded.ZoomOut else Icons.Rounded.ZoomIn,
+                            label = if (isZoomMode) "Zoom Out" else "Zoom In",
+                            active = isZoomMode,
+                            testTag = "reader_zoom_button",
+                            onClick = {
+                                if (isZoomMode) {
+                                    isZoomMode = false
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                } else {
+                                    isZoomMode = true
+                                    isTextSelectMode = false
+                                    zoomScale = 1.0f // Pure 2-finger pinch zoom!
+                                    panOffset = Offset.Zero
+                                    showScrubber = false
+                                }
+                            }
+                        )
+                        ToolbarIconButton(
+                            icon = Icons.Rounded.Tune,
+                            label = "Scrubber",
+                            active = showScrubber,
+                            testTag = "reader_scrubber_button",
+                            onClick = {
+                                isTextSelectMode = false
+                                showScrubber = !showScrubber
+                            }
+                        )
+                        ToolbarIconButton(
+                            icon = Icons.Rounded.GridView,
+                            label = "Pages",
+                            active = showThumbnails,
+                            testTag = "reader_thumbnails_button",
+                            onClick = { showThumbnails = true }
+                        )
+                    }
+                }
+
+                // Landscape top-left `< Save` button
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xCC1A1E28),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 12.dp)
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = ::exitAndSave)
+                        .testTag("reader_save_back_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Save and exit",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Save",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showThumbnails) {
+            ThumbnailsOverlay(
+                fileName = book.fileName,
+                totalPages = totalPages,
+                currentPage = if (isLandscape) (currentSpread.first ?: currentSpread.second ?: 1) else currentPage,
+                pdfPageEngine = pdfPageEngine,
+                onSelectPage = { selected ->
+                    showThumbnails = false
+                    if (isLandscape && spreadPairFor(selected) != currentSpread) {
+                        didFlipInLandscape = true
+                    }
+                    currentPage = selected
+                    if (settings.isSoundEnabled) soundPlayer.playFlip(forward = true)
+                },
+                onClose = { showThumbnails = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReaderTopSaveBar(
+    currentPage: Int,
+    totalPages: Int,
+    onSaveClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF1A1E28))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color.White.copy(alpha = 0.08f),
+            modifier = Modifier
+                .height(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onSaveClick)
+                .testTag("reader_save_back_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Save and exit",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Save",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        Text(
+            text = "$currentPage / $totalPages",
+            color = Color.White.copy(alpha = 0.78f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(end = 12.dp)
+        )
+    }
+}
+
+@Composable
+private fun ToolbarIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) Color(0xFF2563EB).copy(alpha = 0.3f) else Color.Transparent)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (active) Color(0xFF93C5FD) else Color.White,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
+private fun VerticalPdfPageItem(
+    fileName: String,
+    pageNumber: Int,
+    pdfPageEngine: PdfPageEngine
+) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, fileName, pageNumber) {
+        value = pdfPageEngine.renderPage(fileName, pageNumber, targetWidth = 1080)
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.White),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Page $pageNumber",
+                contentScale = ContentScale.FillWidth,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(420.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+}
