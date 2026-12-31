@@ -68,9 +68,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -530,12 +533,14 @@ fun ScrubberJumpPanel(
 }
 
 /**
- * Draggable Pointed Bookmark Ribbon + Orange→Red Delete Circle!
+ * Clean Draggable Carved Wooden Leaf Bookmark + Orange→Red Delete Circle!
  *
- * - Sharp pointed bottom tip lets the user aim the bookmark accurately right at any line of text.
- * - While dragging, a circular **orange delete zone** appears centered right above the bottom toolbar.
- * - Dragging the bookmark into that circle turns it **bright red** AND shakes/wiggles the bookmark!
- * - Releasing inside deletes the bookmark; releasing outside saves its exact `(normX, normY)` position!
+ * - Clean cutout leaf inspired by the user's wooden leaf bookmark (zero text, zero watermark).
+ * - Sharp pointed tip aims **upper-left** toward the left edge of the text line.
+ * - Leaf body arches gracefully down-right, and the curved wooden stem trails **back toward lower-left**.
+ * - Saved `(normX, normY)` coordinates anchor precisely at the sharp upper-left tip.
+ * - While dragging, a circular **orange delete zone** appears centered above the bottom toolbar.
+ * - Dragging over it turns the circle and leaf **red** and shakes the leaf; releasing deletes it!
  */
 @Composable
 fun DraggableBookmarkOverlay(
@@ -550,16 +555,23 @@ fun DraggableBookmarkOverlay(
         val containerW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val containerH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
-        val bookmarkW = 36.dp
-        val bookmarkH = 54.dp
+        val bookmarkW = 62.dp
+        val bookmarkH = 58.dp
         val bmWPx = with(density) { bookmarkW.toPx() }
         val bmHPx = with(density) { bookmarkH.toPx() }
+        // Exact sharp upper-left tip position within the bookmark box
+        val tipFracX = 0.08f
+        val tipFracY = 0.08f
 
         var posX by remember(normX, containerW) {
-            mutableFloatStateOf((normX * containerW - bmWPx / 2f).coerceIn(0f, (containerW - bmWPx).coerceAtLeast(0f)))
+            mutableFloatStateOf(
+                (normX * containerW - bmWPx * tipFracX).coerceIn(0f, (containerW - bmWPx).coerceAtLeast(0f))
+            )
         }
         var posY by remember(normY, containerH) {
-            mutableFloatStateOf((normY * containerH - bmHPx).coerceIn(0f, (containerH - bmHPx).coerceAtLeast(0f)))
+            mutableFloatStateOf(
+                (normY * containerH - bmHPx * tipFracY).coerceIn(0f, (containerH - bmHPx).coerceAtLeast(0f))
+            )
         }
         var isDragging by remember { mutableStateOf(false) }
         var deleteCenterRoot by remember { mutableStateOf(Offset.Zero) }
@@ -618,15 +630,15 @@ fun DraggableBookmarkOverlay(
                 }
             }
 
-            // Pointed Bookmark ribbon (bottom tip aims directly at text!)
+            // Clean Carved Wooden Leaf Bookmark (sharp tip upper-left, stem trailing back-left!)
             Box(
                 modifier = Modifier
                     .offset { IntOffset(posX.roundToInt(), posY.roundToInt()) }
                     .size(width = bookmarkW, height = bookmarkH)
                     .graphicsLayer {
                         rotationZ = if (isOverDeleteZone) shakeAngle else 0f
-                        scaleX = if (isDragging) 1.08f else 1f
-                        scaleY = if (isDragging) 1.08f else 1f
+                        scaleX = if (isDragging) 1.09f else 1f
+                        scaleY = if (isDragging) 1.09f else 1f
                     }
                     .pointerInput(Unit) {
                         detectDragGestures(
@@ -652,8 +664,8 @@ fun DraggableBookmarkOverlay(
                                 if (deleteNow) {
                                     onDeleted()
                                 } else {
-                                    val savedNormX = ((posX + bmWPx / 2f) / containerW).coerceIn(0.05f, 0.95f)
-                                    val savedNormY = ((posY + bmHPx) / containerH).coerceIn(0.08f, 0.98f)
+                                    val savedNormX = ((posX + bmWPx * tipFracX) / containerW).coerceIn(0.01f, 0.94f)
+                                    val savedNormY = ((posY + bmHPx * tipFracY) / containerH).coerceIn(0.02f, 0.94f)
                                     onPositionSaved(savedNormX, savedNormY)
                                 }
                             },
@@ -668,41 +680,225 @@ fun DraggableBookmarkOverlay(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
-                    // Classic bookmark top ribbon merging smoothly into a sharp bottom text-pointer tip!
-                    val path = Path().apply {
-                        moveTo(w * 0.14f, h * 0.04f)
-                        lineTo(w * 0.86f, h * 0.04f)
-                        lineTo(w * 0.86f, h * 0.68f)
-                        lineTo(w * 0.50f, h * 0.98f) // Sharp pointer tip at bottom center
-                        lineTo(w * 0.14f, h * 0.68f)
+
+                    val tip = Offset(w * tipFracX, h * tipFracY)
+
+                    // Outer carved leaf blade (sharp tip at upper-left, rounded arch down-right)
+                    val bladePath = Path().apply {
+                        moveTo(tip.x, tip.y)
+                        // Upper/outer right arc sweeping away from tip
+                        cubicTo(
+                            w * 0.44f, h * 0.04f,
+                            w * 0.80f, h * 0.24f,
+                            w * 0.82f, h * 0.56f
+                        )
+                        // Lower curve sweeping back toward the stem base
+                        cubicTo(
+                            w * 0.83f, h * 0.72f,
+                            w * 0.62f, h * 0.84f,
+                            w * 0.36f, h * 0.80f
+                        )
+                        // Inner/left arc curving gently back up to the sharp tip
+                        cubicTo(
+                            w * 0.14f, h * 0.72f,
+                            w * 0.08f, h * 0.40f,
+                            tip.x, tip.y
+                        )
                         close()
                     }
-                    // Subtle drop shadow
+
+                    // Clean outer wooden frame rim (no text, echoing the carved cutout bookmark silhouette)
+                    val rimPath = Path().apply {
+                        moveTo(w * 0.06f, h * 0.06f)
+                        cubicTo(
+                            w * 0.50f, h * -0.02f,
+                            w * 0.96f, h * 0.22f,
+                            w * 0.94f, h * 0.60f
+                        )
+                        cubicTo(
+                            w * 0.92f, h * 0.84f,
+                            w * 0.62f, h * 0.94f,
+                            w * 0.34f, h * 0.85f
+                        )
+                        cubicTo(
+                            w * 0.06f, h * 0.75f,
+                            w * -0.01f, h * 0.38f,
+                            w * 0.06f, h * 0.06f
+                        )
+                        close()
+                    }
+
+                    // Curved wooden stem continuing out of the spine and trailing back toward LOWER-LEFT!
+                    val stemPath = Path().apply {
+                        moveTo(w * 0.38f, h * 0.74f)
+                        quadraticTo(
+                            w * 0.24f, h * 0.86f,
+                            w * 0.06f, h * 0.92f
+                        )
+                    }
+
+                    // Central curved rib from upper-left tip through the leaf to the stem base
+                    val ribPath = Path().apply {
+                        moveTo(tip.x + w * 0.02f, tip.y + h * 0.02f)
+                        cubicTo(
+                            w * 0.32f, h * 0.26f,
+                            w * 0.48f, h * 0.52f,
+                            w * 0.37f, h * 0.76f
+                        )
+                    }
+
+                    // Soft drop shadow for clean lift on both dark & white pages
+                    val shadowColor = Color.Black.copy(alpha = 0.34f)
                     drawPath(
-                        path = Path().apply {
-                            moveTo(w * 0.14f, h * 0.06f)
-                            lineTo(w * 0.86f, h * 0.06f)
-                            lineTo(w * 0.86f, h * 0.70f)
-                            lineTo(w * 0.50f, h * 1.0f)
-                            lineTo(w * 0.14f, h * 0.70f)
-                            close()
-                        },
-                        color = Color.Black.copy(alpha = 0.28f)
+                        path = rimPath,
+                        color = shadowColor,
+                        style = Stroke(width = w * 0.095f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
                     drawPath(
-                        path = path,
-                        color = if (isOverDeleteZone) Color(0xFFDC2626) else Color(0xFFE11D48)
+                        path = stemPath,
+                        color = shadowColor,
+                        style = Stroke(width = w * 0.095f, cap = StrokeCap.Round)
+                    )
+
+                    val rimBrush = if (isOverDeleteZone) {
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFFEF4444), Color(0xFFB91C1C)),
+                            start = tip,
+                            end = Offset(w * 0.92f, h * 0.86f)
+                        )
+                    } else {
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFFC87424), Color(0xFF9C5114), Color(0xFF7D3E0D)),
+                            start = tip,
+                            end = Offset(w * 0.92f, h * 0.86f)
+                        )
+                    }
+
+                    val bladeBrush = if (isOverDeleteZone) {
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFFFCA5A5), Color(0xFFDC2626), Color(0xFF991B1B)),
+                            start = Offset(w * 0.14f, h * 0.16f),
+                            end = Offset(w * 0.82f, h * 0.76f)
+                        )
+                    } else {
+                        Brush.linearGradient(
+                            colors = listOf(
+                                Color(0xFFF2BE42), // Warm sunlit golden amber
+                                Color(0xFFC9781E), // Honey oak
+                                Color(0xFF7C3A10)  // Deep carved walnut edge
+                            ),
+                            start = Offset(w * 0.18f, h * 0.18f),
+                            end = Offset(w * 0.80f, h * 0.78f)
+                        )
+                    }
+
+                    val veinColor = if (isOverDeleteZone) Color(0xFF7F1D1D) else Color(0xFF5C2909)
+                    val rimOutline = if (isOverDeleteZone) Color(0xFFFECACA) else Color(0xFFF5D08A)
+
+                    // Outer clean wooden frame rim
+                    drawPath(
+                        path = rimPath,
+                        brush = rimBrush,
+                        style = Stroke(width = w * 0.068f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    // Subtle warm specular rim highlight for crisp contrast on dark mode pages
+                    drawPath(
+                        path = rimPath,
+                        color = rimOutline.copy(alpha = 0.55f),
+                        style = Stroke(width = 1.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+
+                    // Inner filled leaf blade
+                    drawPath(path = bladePath, brush = bladeBrush)
+                    drawPath(
+                        path = bladePath,
+                        color = veinColor.copy(alpha = 0.8f),
+                        style = Stroke(width = 1.8f, join = StrokeJoin.Round)
+                    )
+
+                    // Angled side veins above/right of the central rib
+                    val veinStroke = Stroke(width = w * 0.022f, cap = StrokeCap.Round)
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.28f, h * 0.27f),
+                        end = Offset(w * 0.50f, h * 0.15f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.38f, h * 0.40f),
+                        end = Offset(w * 0.68f, h * 0.28f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.43f, h * 0.54f),
+                        end = Offset(w * 0.78f, h * 0.44f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.41f, h * 0.67f),
+                        end = Offset(w * 0.73f, h * 0.64f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+
+                    // Angled side veins below/left of the central rib
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.25f, h * 0.28f),
+                        end = Offset(w * 0.15f, h * 0.44f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.34f, h * 0.41f),
+                        end = Offset(w * 0.17f, h * 0.60f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = veinColor,
+                        start = Offset(w * 0.39f, h * 0.55f),
+                        end = Offset(w * 0.25f, h * 0.72f),
+                        strokeWidth = veinStroke.width,
+                        cap = StrokeCap.Round
+                    )
+
+                    // Central carved wooden stem flowing smoothly back to the lower-left!
+                    drawPath(
+                        path = stemPath,
+                        color = veinColor,
+                        style = Stroke(width = w * 0.088f, cap = StrokeCap.Round)
                     )
                     drawPath(
-                        path = path,
-                        color = Color.White,
-                        style = Stroke(width = 2.5f)
+                        path = stemPath,
+                        color = if (isOverDeleteZone) Color(0xFFDC2626) else Color(0xFF9C5114),
+                        style = Stroke(width = w * 0.056f, cap = StrokeCap.Round)
                     )
-                    // Small bright pinpoint dot right at the aiming tip
+
+                    // Raised central spine/rib over the veins
+                    drawPath(
+                        path = ribPath,
+                        color = veinColor,
+                        style = Stroke(width = w * 0.068f, cap = StrokeCap.Round)
+                    )
+                    drawPath(
+                        path = ribPath,
+                        color = if (isOverDeleteZone) Color(0xFFFCA5A5) else Color(0xFFD98B38),
+                        style = Stroke(width = w * 0.026f, cap = StrokeCap.Round)
+                    )
+
+                    // Crisp tiny aiming gleam right at the upper-left sharp tip
                     drawCircle(
-                        color = Color.White,
-                        radius = 3.5f,
-                        center = Offset(w * 0.50f, h * 0.95f)
+                        color = if (isOverDeleteZone) Color.White else Color(0xFFFFF3C4),
+                        radius = 2.6f,
+                        center = tip
                     )
                 }
             }

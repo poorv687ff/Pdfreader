@@ -101,7 +101,7 @@ class BackupManager(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             onProgress(2, "Preparing backup manifest...")
-            postProgressNotification("Saving FlipShelf Backup", "Preparing files...", 2, true)
+            postProgressNotification("Saving PeroFlip Backup", "Preparing files...", 2, true)
 
             val manifest = BackupManifest(
                 version = 1,
@@ -170,7 +170,7 @@ class BackupManager(
                             val pct = ((writtenBytes.toDouble() / totalBytes.toDouble()) * 100.0).toInt().coerceIn(5, 99)
                             val label = "Packing file ${idx + 1} of ${filesToPack.size} ($pct%)"
                             onProgress(pct, label)
-                            postProgressNotification("Saving FlipShelf Backup", label, pct)
+                            postProgressNotification("Saving PeroFlip Backup", label, pct)
                         }
                     }
                     zipOut.closeEntry()
@@ -179,7 +179,7 @@ class BackupManager(
             }
 
             onProgress(100, "Backup saved successfully!")
-            postProgressNotification("FlipShelf Backup Saved", "Saved ${books.size} PDFs and ${folders.size} folders.", 100, finished = true)
+            postProgressNotification("PeroFlip Backup Saved", "Saved ${books.size} PDFs and ${folders.size} folders.", 100, finished = true)
         }.onFailure { err ->
             postProgressNotification("Backup Failed", err.message ?: "Unable to save backup.", 0, finished = true)
         }
@@ -191,7 +191,7 @@ class BackupManager(
     ): Result<RestoredBackupData> = withContext(Dispatchers.IO) {
         runCatching {
             onProgress(5, "Reading backup archive...")
-            postProgressNotification("Restoring FlipShelf Backup", "Reading archive...", 5, true)
+            postProgressNotification("Restoring PeroFlip Backup", "Reading archive...", 5, true)
 
             val tempDir = File(context.cacheDir, "restore_tmp_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
@@ -217,7 +217,7 @@ class BackupManager(
                             extractedCount++
                             val pct = (10 + (extractedCount * 8)).coerceAtMost(75)
                             onProgress(pct, "Extracted $extractedCount files...")
-                            postProgressNotification("Restoring FlipShelf Backup", "Extracted $extractedCount files...", pct)
+                            postProgressNotification("Restoring PeroFlip Backup", "Extracted $extractedCount files...", pct)
                         }
                         zipIn.closeEntry()
                         entry = zipIn.nextEntry
@@ -226,14 +226,14 @@ class BackupManager(
 
                 val manifestFile = File(tempDir, "backup_manifest.json")
                 if (!manifestFile.exists()) {
-                    throw IllegalStateException("Selected file is not a valid FlipShelf backup.")
+                    throw IllegalStateException("Selected file is not a valid PeroFlip backup.")
                 }
 
                 val manifest = manifestAdapter.fromJson(manifestFile.readText(Charsets.UTF_8))
                     ?: throw IllegalStateException("Backup manifest could not be read.")
 
                 onProgress(82, "Restoring library files...")
-                postProgressNotification("Restoring FlipShelf Backup", "Restoring PDFs & covers...", 82)
+                postProgressNotification("Restoring PeroFlip Backup", "Restoring PDFs & covers...", 82)
 
                 val pdfDestDir = pdfPageEngine.pdfsDir()
                 val coverDestDir = pdfPageEngine.coversDir()
@@ -290,7 +290,7 @@ class BackupManager(
                 )
 
                 onProgress(100, "Restore complete!")
-                postProgressNotification("FlipShelf Restored", "Restored ${books.size} PDFs and ${folders.size} folders.", 100, finished = true)
+                postProgressNotification("PeroFlip Restored", "Restored ${books.size} PDFs and ${folders.size} folders.", 100, finished = true)
                 RestoredBackupData(folders, books, restoredSettings)
             } finally {
                 tempDir.deleteRecursively()

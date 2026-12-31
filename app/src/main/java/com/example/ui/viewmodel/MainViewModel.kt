@@ -12,10 +12,8 @@ import com.example.data.model.PdfBookEntity
 import com.example.data.model.ReadingType
 import com.example.data.model.ThemeMode
 import com.example.data.pdf.BackupManager
-import com.example.data.pdf.FirebaseTranslationRepository
 import com.example.data.pdf.PageFlipSoundPlayer
 import com.example.data.pdf.PdfPageEngine
-import com.example.data.pdf.TranslationRepository
 import com.example.data.repository.LibraryRepository
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,7 +28,6 @@ import kotlinx.coroutines.launch
 
 enum class MainTab {
     UPLOAD,
-    TRANSLATE,
     MY_BOOKS
 }
 
@@ -39,16 +36,6 @@ data class TransferProgressState(
     val title: String = "",
     val detail: String = "",
     val progress: Int = 0
-)
-
-data class TranslationProgressState(
-    val isActive: Boolean = false,
-    val sourceTitle: String = "",
-    val progress: Int = 0,
-    val etaSeconds: Int = 0,
-    val detail: String = "",
-    val lastCompletedTitle: String? = null,
-    val errorMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -64,7 +51,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pdfPageEngine = pdfPageEngine
     )
     private val backupManager = BackupManager(application, pdfPageEngine)
-    val translationRepository: TranslationRepository = FirebaseTranslationRepository(application)
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -171,12 +157,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _transferProgress = MutableStateFlow(TransferProgressState())
     val transferProgress: StateFlow<TransferProgressState> = _transferProgress.asStateFlow()
 
-    private val _isSelectingForTranslate = MutableStateFlow(false)
-    val isSelectingForTranslate: StateFlow<Boolean> = _isSelectingForTranslate.asStateFlow()
-
-    private val _translationProgress = MutableStateFlow(TranslationProgressState())
-    val translationProgress: StateFlow<TranslationProgressState> = _translationProgress.asStateFlow()
-
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
@@ -199,70 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
-        if (tab != MainTab.MY_BOOKS) {
-            _isSelectingForTranslate.value = false
-        }
         _selectedTab.value = tab
-    }
-
-    fun startSelectPdfForTranslation() {
-        _isDragModeEnabled.value = false
-        _openedFolderId.value = null
-        _isSelectingForTranslate.value = true
-        _selectedTab.value = MainTab.MY_BOOKS
-    }
-
-    fun cancelSelectForTranslation() {
-        _isSelectingForTranslate.value = false
-    }
-
-    fun translateBookToHindi(book: PdfBookEntity) {
-        _isSelectingForTranslate.value = false
-        _openedFolderId.value = null
-        _selectedTab.value = MainTab.TRANSLATE
-
-        if (_translationProgress.value.isActive) return
-
-        viewModelScope.launch {
-            val initialEta = ((book.pageCount * 350L) / 1000L).toInt().coerceAtLeast(1)
-            _translationProgress.value = TranslationProgressState(
-                isActive = true,
-                sourceTitle = book.title,
-                progress = 3,
-                etaSeconds = initialEta,
-                detail = "Reading \"${book.title}\"..."
-            )
-
-            val result = translationRepository.translateBookToHindi(
-                sourceBook = book,
-                pdfPageEngine = pdfPageEngine
-            ) { pct, eta, detail ->
-                _translationProgress.value = TranslationProgressState(
-                    isActive = true,
-                    sourceTitle = book.title,
-                    progress = pct,
-                    etaSeconds = eta,
-                    detail = detail
-                )
-            }
-
-            val created = result.getOrNull()
-            if (created != null) {
-                libraryRepository.insertTranslatedBook(created)
-                _translationProgress.value = TranslationProgressState(
-                    isActive = false,
-                    lastCompletedTitle = created.title
-                )
-                _messages.tryEmit("Added \"${created.title}\" to My Books")
-            } else {
-                val errMsg = result.exceptionOrNull()?.message ?: "Translation failed."
-                _translationProgress.value = TranslationProgressState(
-                    isActive = false,
-                    errorMessage = errMsg
-                )
-                _messages.tryEmit(errMsg)
-            }
-        }
     }
 
     fun updateSearchQuery(query: String) {

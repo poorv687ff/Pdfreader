@@ -81,7 +81,6 @@ fun MyBooksScreen(
     folderCounts: Map<Long, Int>,
     searchQuery: String,
     isDragModeEnabled: Boolean,
-    isSelectingForTranslate: Boolean = false,
     getCoverPath: (String?) -> String?,
     onSearchChange: (String) -> Unit,
     onToggleDragMode: () -> Unit,
@@ -90,8 +89,6 @@ fun MyBooksScreen(
     onDeleteFolder: (Long) -> Unit,
     onOpenFolder: (Long) -> Unit,
     onOpenBook: (Long) -> Unit,
-    onSelectForTranslate: (PdfBookEntity) -> Unit = {},
-    onCancelSelectTranslate: () -> Unit = {},
     onRenameBook: (Long, String) -> Unit,
     onDeleteBook: (Long) -> Unit,
     onMoveBookToFolder: (Long, Long, String) -> Unit,
@@ -309,34 +306,7 @@ fun MyBooksScreen(
                 }
             }
 
-            if (isSelectingForTranslate) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Select a PDF (here or inside any folder) to translate to simple Hindi.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = onCancelSelectTranslate) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Cancel selection",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                }
-            } else if (isDragModeEnabled) {
+            if (isDragModeEnabled) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
@@ -490,12 +460,8 @@ fun MyBooksScreen(
                             coverPath = getCoverPath(book.coverFileName),
                             isBeingDragged = isBeingDragged,
                             showDragHint = isDragModeEnabled && !isBeingDragged && folders.isNotEmpty(),
-                            isSelectForTranslate = isSelectingForTranslate,
                             modifier = cardModifier,
-                            onClick = {
-                                if (isSelectingForTranslate) onSelectForTranslate(book)
-                                else onOpenBook(book.id)
-                            },
+                            onClick = { onOpenBook(book.id) },
                             onMenuClick = { actionTargetBook = book }
                         )
                     }

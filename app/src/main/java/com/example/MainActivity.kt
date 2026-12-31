@@ -58,10 +58,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.ThemeMode
 import com.example.ui.reader.PdfReaderScreen
 import com.example.ui.screens.FolderDetailScreen
-import com.example.ui.screens.MonochromeTranslateIcon
 import com.example.ui.screens.MyBooksScreen
 import com.example.ui.screens.SettingsScreen
-import com.example.ui.screens.TranslateScreen
 import com.example.ui.screens.UploadScreen
 import com.example.ui.theme.FlipShelfTheme
 import com.example.ui.viewmodel.MainTab
@@ -76,8 +74,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Must run before setContent, ViewModels, or any Firebase operation.
-        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             FlipShelfApp(viewModel = viewModel)
@@ -95,8 +91,6 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     val folderCounts by viewModel.folderCounts.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val isDragModeEnabled by viewModel.isDragModeEnabled.collectAsStateWithLifecycle()
-    val isSelectingForTranslate by viewModel.isSelectingForTranslate.collectAsStateWithLifecycle()
-    val translationProgress by viewModel.translationProgress.collectAsStateWithLifecycle()
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderBooks by viewModel.openedFolderBooks.collectAsStateWithLifecycle()
@@ -204,25 +198,6 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 modifier = Modifier.testTag("nav_upload_pdf")
                             )
                             NavigationBarItem(
-                                selected = selectedTab == MainTab.TRANSLATE,
-                                onClick = { viewModel.selectTab(MainTab.TRANSLATE) },
-                                icon = {
-                                    Icon(
-                                        imageVector = MonochromeTranslateIcon,
-                                        contentDescription = "Translate to Hindi"
-                                    )
-                                },
-                                label = { Text("Translate") },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                modifier = Modifier.testTag("nav_translate")
-                            )
-                            NavigationBarItem(
                                 selected = selectedTab == MainTab.MY_BOOKS,
                                 onClick = { viewModel.selectTab(MainTab.MY_BOOKS) },
                                 icon = {
@@ -256,12 +231,10 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                         FolderDetailScreen(
                             folder = folder,
                             books = openedFolderBooks,
-                            isSelectingForTranslate = isSelectingForTranslate,
                             getCoverPath = viewModel::getCoverFilePath,
                             onBack = viewModel::closeFolder,
                             onDeleteFolder = { viewModel.tryDeleteFolder(folder.id, closeIfDeleted = true) },
                             onOpenBook = viewModel::openReader,
-                            onSelectForTranslate = viewModel::translateBookToHindi,
                             onRenameBook = viewModel::renameBook,
                             onDeleteBook = viewModel::deleteBook,
                             onMoveBookOut = { bookId -> viewModel.moveBookToFolder(bookId, null) },
@@ -276,7 +249,7 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 onSaveBackupClick = {
                                     runWithOptionalNotificationPermission {
                                         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                                        saveBackupLauncher.launch("FlipShelf_Backup_$stamp.zip")
+                                        saveBackupLauncher.launch("PeroFlip_Backup_$stamp.zip")
                                     }
                                 },
                                 onLoadBackupClick = {
@@ -287,15 +260,6 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                             )
                         }
 
-                        MainTab.TRANSLATE -> {
-                            TranslateScreen(
-                                isLiveAiEnabled = viewModel.translationRepository.isLiveAiEnabled,
-                                statusNotice = viewModel.translationRepository.statusNotice,
-                                progressState = translationProgress,
-                                onSelectPdfClick = viewModel::startSelectPdfForTranslation
-                            )
-                        }
-
                         MainTab.MY_BOOKS -> {
                             MyBooksScreen(
                                 folders = folders,
@@ -303,7 +267,6 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 folderCounts = folderCounts,
                                 searchQuery = searchQuery,
                                 isDragModeEnabled = isDragModeEnabled,
-                                isSelectingForTranslate = isSelectingForTranslate,
                                 getCoverPath = viewModel::getCoverFilePath,
                                 onSearchChange = viewModel::updateSearchQuery,
                                 onToggleDragMode = viewModel::toggleDragMode,
@@ -312,8 +275,6 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 onDeleteFolder = { id -> viewModel.tryDeleteFolder(id) },
                                 onOpenFolder = viewModel::openFolder,
                                 onOpenBook = viewModel::openReader,
-                                onSelectForTranslate = viewModel::translateBookToHindi,
-                                onCancelSelectTranslate = viewModel::cancelSelectForTranslation,
                                 onRenameBook = viewModel::renameBook,
                                 onDeleteBook = viewModel::deleteBook,
                                 onMoveBookToFolder = { bookId, folderId, folderName ->

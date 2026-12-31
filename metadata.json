@@ -1,6 +1,6 @@
 {
-  "name": "FlipShelf",
-  "description": "Upload, organize into folders, and read PDFs like a realistic 3D flip book with eye care, dim light, landscape double-page spreads, and offline backup.",
+  "name": "PeroFlip",
+  "description": "Upload, organize into folders, and read PDFs like a realistic 3D flip book with offline text selection, leaf bookmark, eye care, dim light, landscape spreads, and backup.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

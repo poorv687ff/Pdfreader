@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">FlipShelf</string>
+    <string name="app_name">PeroFlip</string>
     <string name="nav_upload_pdf">Upload PDF</string>
     <string name="nav_my_books">My Books</string>
     <string name="add_folder">Add Folder</string>
@@ -37,7 +37,7 @@
     <string name="thumbnails_title">Pages</string>
     <string name="search_page_hint">Search page number...</string>
     <string name="backup_channel_name">Backup &amp; Restore</string>
-    <string name="backup_channel_desc">Shows progress when saving or restoring FlipShelf backups</string>
+    <string name="backup_channel_desc">Shows progress when saving or restoring PeroFlip backups</string>
     <string name="empty_library_title">Your shelf is empty</string>
     <string name="empty_library_desc">Switch to Upload PDF to add books and start reading.</string>
     <string name="empty_folder_title">No PDFs in this folder</string>

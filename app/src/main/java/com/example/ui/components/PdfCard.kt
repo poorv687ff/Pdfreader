@@ -72,7 +72,6 @@ fun PdfCard(
     coverPath: String?,
     isBeingDragged: Boolean = false,
     showDragHint: Boolean = false,
-    isSelectForTranslate: Boolean = false,
     reorderHandleModifier: Modifier? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
@@ -89,16 +88,9 @@ fun PdfCard(
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .border(
-                width = when {
-                    isSelectForTranslate -> 2.dp
-                    showDragHint || isReorder -> 1.5.dp
-                    else -> 1.dp
-                },
-                color = when {
-                    isSelectForTranslate -> MaterialTheme.colorScheme.primary
-                    showDragHint || isReorder -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                    else -> MaterialTheme.colorScheme.outlineVariant
-                },
+                width = if (showDragHint || isReorder) 1.5.dp else 1.dp,
+                color = if (showDragHint || isReorder) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                else MaterialTheme.colorScheme.outlineVariant,
                 shape = RoundedCornerShape(16.dp)
             )
             .clickable(enabled = !showDragHint && !isReorder, onClick = onClick)
@@ -214,21 +206,6 @@ fun PdfCard(
                 ) {
                     Text(
                         text = "Drag onto folder",
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            } else if (isSelectForTranslate) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 8.dp)
-                ) {
-                    Text(
-                        text = "Tap to Translate",
                         color = MaterialTheme.colorScheme.onPrimary,
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)

@@ -1,4 +1,4 @@
-name: Build FlipShelf Release APK
+name: Build PeroFlip Release APK
 
 on:
   push:
@@ -62,7 +62,7 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=FlipShelf,O=FlipShelf,C=US"
+              -dname "CN=PeroFlip,O=PeroFlip,C=US"
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
@@ -74,35 +74,17 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Restore Firebase google-services.json
-        env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "Writing app/google-services.json from GOOGLE_SERVICES_JSON secret."
-            FIRST_CHAR="$(printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d ' \n\r\t' | cut -c1)"
-            if [ "$FIRST_CHAR" = "{" ]; then
-              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            else
-              printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
-            fi
-          elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json not found and GOOGLE_SERVICES_JSON secret is not set. Live Hindi translation & AI text selection will be disabled in this APK."
-          else
-            echo "Using app/google-services.json from repository."
-          fi
-
       - name: Build Release APK
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Copy APK with clean release name
-        run: cp app/build/outputs/apk/release/app-release.apk FlipShelf-latest.apk
+        run: cp app/build/outputs/apk/release/app-release.apk PeroFlip-latest.apk
 
       - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FlipShelf-release-apk
-          path: FlipShelf-latest.apk
+          name: PeroFlip-release-apk
+          path: PeroFlip-latest.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -111,9 +93,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: FlipShelf Latest APK
-          body: "Latest Release APK for FlipShelf. Download FlipShelf-latest.apk directly and install."
-          files: FlipShelf-latest.apk
+          name: PeroFlip Latest APK
+          body: "Latest Release APK for PeroFlip. Download PeroFlip-latest.apk directly and install."
+          files: PeroFlip-latest.apk
           make_latest: "true"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -89,12 +89,10 @@ import kotlin.math.roundToInt
 fun FolderDetailScreen(
     folder: FolderEntity,
     books: List<PdfBookEntity>,
-    isSelectingForTranslate: Boolean = false,
     getCoverPath: (String?) -> String?,
     onBack: () -> Unit,
     onDeleteFolder: () -> Unit,
     onOpenBook: (Long) -> Unit,
-    onSelectForTranslate: (PdfBookEntity) -> Unit = {},
     onRenameBook: (Long, String) -> Unit,
     onDeleteBook: (Long) -> Unit,
     onMoveBookOut: (Long) -> Unit,
@@ -214,13 +212,12 @@ fun FolderDetailScreen(
                     )
                     Text(
                         text = when {
-                            isSelectingForTranslate -> "Tap any PDF to translate to Hindi"
                             isReorderMode -> "Hold = and drag to swap"
                             books.size == 1 -> "1 PDF"
                             else -> "${books.size} PDFs"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isReorderMode || isSelectingForTranslate) MaterialTheme.colorScheme.primary
+                        color = if (isReorderMode) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -246,7 +243,7 @@ fun FolderDetailScreen(
                         Text("Done")
                     }
                 } else {
-                    if (books.size >= 2 && !isSelectingForTranslate) {
+                    if (books.size >= 2) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -455,17 +452,13 @@ fun FolderDetailScreen(
                             book = book,
                             coverPath = getCoverPath(book.coverFileName),
                             isBeingDragged = isDraggingThis,
-                            isSelectForTranslate = isSelectingForTranslate,
                             reorderHandleModifier = handleModifier,
                             modifier = Modifier
                                 .animateItem()
                                 .onGloballyPositioned { coords ->
                                     cardBounds[book.id] = coords.boundsInRoot()
                                 },
-                            onClick = {
-                                if (isSelectingForTranslate) onSelectForTranslate(book)
-                                else onOpenBook(book.id)
-                            },
+                            onClick = { onOpenBook(book.id) },
                             onMenuClick = { actionTargetBook = book }
                         )
                     }

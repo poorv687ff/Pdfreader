@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "FlipShelf"
+rootProject.name = "PeroFlip"
 
 include(":app")
