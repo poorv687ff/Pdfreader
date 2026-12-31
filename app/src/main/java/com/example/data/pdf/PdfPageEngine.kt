@@ -125,11 +125,15 @@ class PdfPageEngine(private val context: Context) {
         }
     }
 
-    suspend fun getCachedPageOrNull(fileName: String, pageNumber: Int, targetWidth: Int): Bitmap? {
-        val bucketWidth = ((targetWidth.coerceIn(120, 1800) + 159) / 160) * 160
+    fun getCachedPageSync(fileName: String, pageNumber: Int, targetWidth: Int): Bitmap? {
+        val clampedWidth = targetWidth.coerceIn(120, 1800)
+        val bucketWidth = ((clampedWidth + 159) / 160) * 160
         val key = "${fileName}_${pageNumber}_f_$bucketWidth"
         return pageCache.get(key)?.takeIf { !it.isRecycled }
     }
+
+    suspend fun getCachedPageOrNull(fileName: String, pageNumber: Int, targetWidth: Int): Bitmap? =
+        getCachedPageSync(fileName, pageNumber, targetWidth)
 
     /**
      * Renders a single 1-indexed page into a fresh, uncached [Bitmap] suitable for OCR/translation.

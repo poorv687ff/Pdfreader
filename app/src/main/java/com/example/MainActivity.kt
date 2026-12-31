@@ -1,13 +1,18 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
@@ -115,7 +120,7 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     }
 
     val pdfPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
+        contract = remember { OpenMultiplePdfsContract() }
     ) { uris ->
         if (uris.isNotEmpty()) viewModel.importPdfs(uris)
     }
@@ -351,5 +356,35 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                 )
             }
         }
+    }
+}
+
+/**
+ * Custom multi-PDF document picker contract that explicitly sets EXTRA_ALLOW_MULTIPLE,
+ * reads ALL selected URIs from ClipData + single Data fallback, and deduplicates them
+ * reliably across OEM Android file managers.
+ */
+private class OpenMultiplePdfsContract : ActivityResultContract<Array<String>, List<Uri>>() {
+    override fun createIntent(context: Context, input: Array<String>): Intent {
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_MIME_TYPES, input)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): List<Uri> {
+        if (resultCode != Activity.RESULT_OK || intent == null) return emptyList()
+        val result = linkedSetOf<Uri>()
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { result.add(it) }
+            }
+        }
+        intent.data?.let { result.add(it) }
+        return result.toList()
     }
 }

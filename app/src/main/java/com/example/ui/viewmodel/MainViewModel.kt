@@ -510,6 +510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        soundPlayer.release()
         pdfPageEngine.close()
     }
 }

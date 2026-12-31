@@ -57,6 +57,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -79,17 +80,8 @@ import com.example.data.model.ReadingType
 import com.example.data.pdf.PageFlipSoundPlayer
 import com.example.data.pdf.PdfPageEngine
 import com.example.ui.components.ReaderFilterOverlay
-import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-
-private data class SpreadBitmaps(
-    val curLeft: Bitmap? = null,
-    val curRight: Bitmap? = null,
-    val nextLeft: Bitmap? = null,
-    val nextRight: Bitmap? = null,
-    val prevLeft: Bitmap? = null,
-    val prevRight: Bitmap? = null
-)
+import kotlinx.coroutines.launch
 
 /**
  * Fullscreen Flip Book & Vertical PDF Reader Screen.
@@ -273,55 +265,101 @@ fun PdfReaderScreen(
         }
     }
 
-    // Parallel pre-render of current + adjacent pages/spreads so flipping NEVER flashes blank!
-    val portraitBitmaps by produceState<Triple<Bitmap?, Bitmap?, Bitmap?>?>(
-        initialValue = null,
-        key1 = book.fileName,
-        key2 = currentPage,
-        key3 = isLandscape
-    ) {
-        if (!isBookMode || isLandscape) return@produceState
-        value = coroutineScope {
-            val curD = async { pdfPageEngine.renderPage(book.fileName, currentPage, targetWidth = 1080) }
-            val prevD = async {
-                if (currentPage > 1) pdfPageEngine.renderPage(book.fileName, currentPage - 1, targetWidth = 1080) else null
+    // Instant synchronous bitmap maps backed by PdfPageEngine LruCache.
+    // Preloads 2 pages behind + 2 pages ahead so flipping NEVER flashes an old page back for even 1 frame!
+    val portraitPageMap = remember(book.fileName) { mutableStateMapOf<Int, Bitmap>() }
+    val spreadPageMap = remember(book.fileName) { mutableStateMapOf<Int, Bitmap>() }
+
+    LaunchedEffect(book.fileName, currentPage, isLandscape, isBookMode, totalPages) {
+        if (!isBookMode || isLandscape) return@LaunchedEffect
+        val targets = listOf(
+            currentPage,
+            currentPage + 1,
+            currentPage - 1,
+            currentPage + 2,
+            currentPage - 2
+        ).filter { it in 1..totalPages }.distinct()
+
+        // Render closest missing pages in parallel so adjacent leaves are always hot in memory
+        coroutineScope {
+            targets.forEach { pg ->
+                if (portraitPageMap[pg] == null) {
+                    val cached = pdfPageEngine.getCachedPageSync(book.fileName, pg, targetWidth = 1080)
+                    if (cached != null && !cached.isRecycled) {
+                        portraitPageMap[pg] = cached
+                    } else {
+                        launch {
+                            val bmp = pdfPageEngine.renderPage(book.fileName, pg, targetWidth = 1080)
+                            if (bmp != null && !bmp.isRecycled) portraitPageMap[pg] = bmp
+                        }
+                    }
+                }
             }
-            val nextD = async {
-                if (currentPage < totalPages) pdfPageEngine.renderPage(book.fileName, currentPage + 1, targetWidth = 1080) else null
-            }
-            Triple(prevD.await(), curD.await(), nextD.await())
         }
+        // Keep UI map lean (LruCache retains bitmaps for quick return)
+        val keysToDrop = portraitPageMap.keys.filter { it < currentPage - 6 || it > currentPage + 6 }
+        keysToDrop.forEach { portraitPageMap.remove(it) }
     }
 
-    val spreadBitmaps by produceState(
-        initialValue = SpreadBitmaps(),
-        key1 = book.fileName,
-        key2 = currentSpread,
-        key3 = isLandscape
-    ) {
-        if (!isBookMode || !isLandscape) return@produceState
-        value = coroutineScope {
-            val nextAnchor = ((currentSpread.first ?: 0) + 2).coerceAtMost(totalPages)
-            val nextPair = if (canGoNextSpread) spreadPairFor(nextAnchor) else null
-            val prevAnchor = ((currentSpread.first ?: 2) - 2).coerceAtLeast(1)
-            val prevPair = if (canGoPrevSpread) spreadPairFor(prevAnchor) else null
+    val nextSpreadPair = remember(currentSpread, totalPages, canGoNextSpread) {
+        if (!canGoNextSpread) null
+        else spreadPairFor(((currentSpread.first ?: 0) + 2).coerceAtMost(totalPages))
+    }
+    val next2SpreadPair = remember(nextSpreadPair, totalPages) {
+        val np = nextSpreadPair ?: return@remember null
+        val anchor = (np.first ?: 0) + 2
+        if (anchor <= totalPages) spreadPairFor(anchor) else null
+    }
+    val prevSpreadPair = remember(currentSpread, totalPages, canGoPrevSpread) {
+        if (!canGoPrevSpread) null
+        else spreadPairFor(((currentSpread.first ?: 2) - 2).coerceAtLeast(1))
+    }
+    val prev2SpreadPair = remember(prevSpreadPair, totalPages) {
+        val pp = prevSpreadPair ?: return@remember null
+        val anchor = (pp.first ?: 2) - 2
+        if (anchor >= 1) spreadPairFor(anchor) else null
+    }
 
-            val cL = async { currentSpread.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
-            val cR = async { currentSpread.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
-            val nL = async { nextPair?.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
-            val nR = async { nextPair?.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
-            val pL = async { prevPair?.first?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
-            val pR = async { prevPair?.second?.let { pdfPageEngine.renderPage(book.fileName, it, targetWidth = 860) } }
+    LaunchedEffect(book.fileName, currentSpread, isLandscape, isBookMode, totalPages) {
+        if (!isBookMode || !isLandscape) return@LaunchedEffect
+        val targets = listOfNotNull(
+            currentSpread.first, currentSpread.second,
+            nextSpreadPair?.first, nextSpreadPair?.second,
+            prevSpreadPair?.first, prevSpreadPair?.second,
+            next2SpreadPair?.first, next2SpreadPair?.second,
+            prev2SpreadPair?.first, prev2SpreadPair?.second
+        ).filter { it in 1..totalPages }.distinct()
 
-            SpreadBitmaps(
-                curLeft = cL.await(),
-                curRight = cR.await(),
-                nextLeft = nL.await(),
-                nextRight = nR.await(),
-                prevLeft = pL.await(),
-                prevRight = pR.await()
-            )
+        coroutineScope {
+            targets.forEach { pg ->
+                if (spreadPageMap[pg] == null) {
+                    val cached = pdfPageEngine.getCachedPageSync(book.fileName, pg, targetWidth = 860)
+                    if (cached != null && !cached.isRecycled) {
+                        spreadPageMap[pg] = cached
+                    } else {
+                        launch {
+                            val bmp = pdfPageEngine.renderPage(book.fileName, pg, targetWidth = 860)
+                            if (bmp != null && !bmp.isRecycled) spreadPageMap[pg] = bmp
+                        }
+                    }
+                }
+            }
         }
+        val anchor = currentSpread.first ?: currentSpread.second ?: 1
+        val keysToDrop = spreadPageMap.keys.filter { it < anchor - 10 || it > anchor + 10 }
+        keysToDrop.forEach { spreadPageMap.remove(it) }
+    }
+
+    fun getPortraitBitmapSync(pg: Int): Bitmap? {
+        if (pg !in 1..totalPages) return null
+        return portraitPageMap[pg]?.takeIf { !it.isRecycled }
+            ?: pdfPageEngine.getCachedPageSync(book.fileName, pg, targetWidth = 1080)
+    }
+
+    fun getSpreadBitmapSync(pg: Int?): Bitmap? {
+        if (pg == null || pg !in 1..totalPages) return null
+        return spreadPageMap[pg]?.takeIf { !it.isRecycled }
+            ?: pdfPageEngine.getCachedPageSync(book.fileName, pg, targetWidth = 860)
     }
 
     val isBookmarkVisibleHere = bookmarkPage != null && (
@@ -502,11 +540,13 @@ fun PdfReaderScreen(
                         .weight(1f)
                         .fillMaxWidth()
                 ) {
-                    val triple = portraitBitmaps
+                    val curPortraitBmp = getPortraitBitmapSync(currentPage)
+                    val prevPortraitBmp = getPortraitBitmapSync(currentPage - 1)
+                    val nextPortraitBmp = getPortraitBitmapSync(currentPage + 1)
                     FlipBookCanvas(
-                        currentBitmap = triple?.second,
-                        prevBitmap = triple?.first,
-                        nextBitmap = triple?.third,
+                        currentBitmap = curPortraitBmp,
+                        prevBitmap = prevPortraitBmp,
+                        nextBitmap = nextPortraitBmp,
                         canGoNext = currentPage < totalPages,
                         canGoPrev = currentPage > 1,
                         isZoomMode = isZoomMode,
@@ -532,7 +572,7 @@ fun PdfReaderScreen(
                         pageKey = "p_${book.id}_$currentPage"
                     )
 
-                    if (triple?.second == null) {
+                    if (curPortraitBmp == null) {
                         CircularProgressIndicator(
                             color = Color.White,
                             modifier = Modifier.align(Alignment.Center)
@@ -562,7 +602,7 @@ fun PdfReaderScreen(
                         TextSelectionOverlay(
                             fileName = book.fileName,
                             leftPage = currentPage,
-                            leftBitmap = triple?.second,
+                            leftBitmap = curPortraitBmp,
                             rightPage = null,
                             rightBitmap = null,
                             isSpread = false,
@@ -698,13 +738,19 @@ fun PdfReaderScreen(
                             .weight(1f)
                             .fillMaxHeight()
                     ) {
+                        val curLeftBmp = getSpreadBitmapSync(currentSpread.first)
+                        val curRightBmp = getSpreadBitmapSync(currentSpread.second)
+                        val nextLeftBmp = getSpreadBitmapSync(nextSpreadPair?.first)
+                        val nextRightBmp = getSpreadBitmapSync(nextSpreadPair?.second)
+                        val prevLeftBmp = getSpreadBitmapSync(prevSpreadPair?.first)
+                        val prevRightBmp = getSpreadBitmapSync(prevSpreadPair?.second)
                         SpreadFlipBookCanvas(
-                            curLeft = spreadBitmaps.curLeft,
-                            curRight = spreadBitmaps.curRight,
-                            nextLeft = spreadBitmaps.nextLeft,
-                            nextRight = spreadBitmaps.nextRight,
-                            prevLeft = spreadBitmaps.prevLeft,
-                            prevRight = spreadBitmaps.prevRight,
+                            curLeft = curLeftBmp,
+                            curRight = curRightBmp,
+                            nextLeft = nextLeftBmp,
+                            nextRight = nextRightBmp,
+                            prevLeft = prevLeftBmp,
+                            prevRight = prevRightBmp,
                             canGoNext = canGoNextSpread,
                             canGoPrev = canGoPrevSpread,
                             isZoomMode = isZoomMode,
@@ -726,7 +772,7 @@ fun PdfReaderScreen(
                             spreadKey = "ls_${book.id}_${currentSpread.first}_${currentSpread.second}"
                         )
 
-                        if (spreadBitmaps.curRight == null && spreadBitmaps.curLeft == null) {
+                        if (curRightBmp == null && curLeftBmp == null) {
                             CircularProgressIndicator(
                                 color = Color.White,
                                 modifier = Modifier.align(Alignment.Center)
@@ -756,9 +802,9 @@ fun PdfReaderScreen(
                             TextSelectionOverlay(
                                 fileName = book.fileName,
                                 leftPage = currentSpread.first,
-                                leftBitmap = spreadBitmaps.curLeft,
+                                leftBitmap = curLeftBmp,
                                 rightPage = currentSpread.second,
-                                rightBitmap = spreadBitmaps.curRight,
+                                rightBitmap = curRightBmp,
                                 isSpread = true,
                                 pdfPageEngine = pdfPageEngine,
                                 onClose = { isTextSelectMode = false }

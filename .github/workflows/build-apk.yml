@@ -74,6 +74,24 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Restore Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "Writing app/google-services.json from GOOGLE_SERVICES_JSON secret."
+            FIRST_CHAR="$(printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d ' \n\r\t' | cut -c1)"
+            if [ "$FIRST_CHAR" = "{" ]; then
+              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
+            fi
+          elif [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json not found and GOOGLE_SERVICES_JSON secret is not set. Live Hindi translation & AI text selection will be disabled in this APK."
+          else
+            echo "Using app/google-services.json from repository."
+          fi
+
       - name: Build Release APK
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
