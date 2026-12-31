@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-release-apk:
@@ -50,7 +50,7 @@ jobs:
             echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            echo "::warning::No release keystore secrets found; generating an ephemeral upload keystore so this release APK is installable for testing."
+            echo "::warning::No release keystore secrets found; generating an ephemeral upload keystore so this release APK is installable."
             EPHEMERAL_PASS="$(openssl rand -hex 16)"
             echo "::add-mask::$EPHEMERAL_PASS"
             rm -f "$KEYSTORE_FILE"
@@ -77,10 +77,25 @@ jobs:
       - name: Build Release APK
         run: ./gradlew assembleRelease --no-daemon --stacktrace
 
+      - name: Copy APK with clean release name
+        run: cp app/build/outputs/apk/release/app-release.apk FlipShelf-latest.apk
+
       - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: FlipShelf-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
+          path: FlipShelf-latest.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish to GitHub Releases
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: FlipShelf Latest APK
+          body: "Latest Release APK for FlipShelf. Download FlipShelf-latest.apk directly and install."
+          files: FlipShelf-latest.apk
+          make_latest: "true"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
