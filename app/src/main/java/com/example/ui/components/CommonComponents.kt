@@ -69,6 +69,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -184,45 +185,107 @@ fun Modifier.verticalGridScrollbar(
 }
 
 /**
- * Wide, short, interactive rounded-pill scrollbar placed in a dedicated right gutter
- * (matching the reorder video: generous right-side space, short chunky capsule thumb,
- * and smooth touch dragging to fast-scroll through the grid).
+ * Wide, short, interactive rounded-pill scrollbar placed in a dedicated right gutter.
+ * Uses exact pixel-ratio math between total content height and viewport height so:
+ *  - Top (0%) shows the very top of the grid
+ *  - Bottom (100%) shows the very bottom of the last row
+ *  - Dragging the pill locks smoothly 1:1 under the user's finger with zero glitching
  */
 @Composable
 fun DraggablePillScrollbar(
     gridState: LazyGridState,
     thumbColor: Color,
     trackColor: Color,
+    columns: Int = 2,
+    fullWidthHeaderCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
-    val scrollInfo by remember {
+    // Plain non-snapshot cache so height estimates never wobble or trigger snapshot writes in derivedStateOf
+    val cachedHeights = remember { FloatArray(2) } // [0] = headerHeightPx, [1] = bookHeightPx
+
+    // Lock thumb to user's finger during active drag so grid recompositions never fight the thumb
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf(0f) }
+
+    data class ScrollMetrics(
+        val canScroll: Boolean,
+        val scrollFraction: Float,
+        val maxScrollPx: Float,
+        val beforePadPx: Float,
+        val spacingPx: Float,
+        val headerHeightPx: Float,
+        val bookHeightPx: Float,
+        val totalItems: Int
+    )
+
+    val metrics by remember(columns, fullWidthHeaderCount) {
         derivedStateOf {
             val info = gridState.layoutInfo
             val total = info.totalItemsCount
             val visibleItems = info.visibleItemsInfo
-            val visibleCount = visibleItems.size
-            val canScroll = total > visibleCount && visibleCount > 0 &&
-                (gridState.canScrollForward || gridState.canScrollBackward)
+            val viewportH = info.viewportSize.height.toFloat()
+            val beforePad = info.beforeContentPadding.toFloat()
+            val afterPad = info.afterContentPadding.toFloat()
+            val spacing = info.mainAxisItemSpacing.toFloat()
 
-            if (!canScroll) {
-                Triple(false, 0f, total)
+            if (total == 0 || visibleItems.isEmpty() || viewportH <= 0f) {
+                ScrollMetrics(false, 0f, 0f, beforePad, spacing, cachedHeights[0], cachedHeights[1], total)
             } else {
-                // Smooth continuous scroll fraction accounting for sub-item offset
-                val firstItem = visibleItems.first()
-                val avgRowHeight = (firstItem.size.height + info.mainAxisItemSpacing).coerceAtLeast(1)
-                val firstIdx = gridState.firstVisibleItemIndex.toFloat()
-                val offsetFrac = (gridState.firstVisibleItemScrollOffset.toFloat() / avgRowHeight).coerceIn(0f, 1f)
-                val maxIdx = (total - visibleCount).coerceAtLeast(1).toFloat()
-                val fraction = ((firstIdx + offsetFrac) / maxIdx).coerceIn(0f, 1f)
-                Triple(true, fraction, total)
+                val safeHeaders = fullWidthHeaderCount.coerceIn(0, total)
+                val headerSample = visibleItems.firstOrNull { it.index < safeHeaders }?.size?.height?.toFloat()
+                if (headerSample != null && headerSample > 0f) {
+                    cachedHeights[0] = headerSample
+                }
+                val bookSample = visibleItems.firstOrNull { it.index >= safeHeaders }?.size?.height?.toFloat()
+                if (bookSample != null && bookSample > 0f) {
+                    cachedHeights[1] = bookSample
+                }
+
+                val hH = cachedHeights[0].takeIf { it > 0f } ?: with(density) { 64.dp.toPx() }
+                val bH = cachedHeights[1].takeIf { it > 0f } ?: visibleItems.first().size.height.toFloat().coerceAtLeast(100f)
+
+                val bookCount = (total - safeHeaders).coerceAtLeast(0)
+                val bookRows = (bookCount + columns - 1) / columns
+
+                val headersTotalPx = when {
+                    safeHeaders == 0 -> 0f
+                    bookRows > 0 -> safeHeaders * (hH + spacing)
+                    else -> safeHeaders * hH + (safeHeaders - 1) * spacing
+                }
+                val booksTotalPx = if (bookRows > 0) {
+                    bookRows * bH + (bookRows - 1) * spacing
+                } else 0f
+
+                val totalContentPx = beforePad + headersTotalPx + booksTotalPx + afterPad
+                val maxScrollPx = (totalContentPx - viewportH).coerceAtLeast(0f)
+                val canScroll = maxScrollPx > 8f && (gridState.canScrollForward || gridState.canScrollBackward)
+
+                val fraction = when {
+                    !canScroll -> 0f
+                    !gridState.canScrollBackward -> 0f
+                    !gridState.canScrollForward -> 1f
+                    else -> {
+                        val first = visibleItems.first()
+                        val idx = first.index
+                        val currentScrollPx = if (idx < safeHeaders) {
+                            beforePad + idx * (hH + spacing) - first.offset.y
+                        } else {
+                            val bookRowIdx = (idx - safeHeaders) / columns
+                            beforePad + headersTotalPx + bookRowIdx * (bH + spacing) - first.offset.y
+                        }
+                        (currentScrollPx / maxScrollPx).coerceIn(0f, 1f)
+                    }
+                }
+
+                ScrollMetrics(canScroll, fraction, maxScrollPx, beforePad, spacing, hH, bH, total)
             }
         }
     }
 
-    val (showScrollbar, scrollFraction, totalItems) = scrollInfo
+    val latestMetrics by rememberUpdatedState(metrics)
 
     BoxWithConstraints(
         modifier = modifier
@@ -230,40 +293,80 @@ fun DraggablePillScrollbar(
             .padding(vertical = 12.dp),
         contentAlignment = Alignment.TopCenter
     ) {
-        if (showScrollbar) {
+        if (metrics.canScroll) {
             val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(80f)
             val thumbHeightDp = 52.dp
             val thumbWidthDp = 18.dp
             val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
             val scrollableTrackPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-            val thumbTopPx = (scrollableTrackPx * scrollFraction).roundToInt()
 
-            fun scrollToY(yPx: Float) {
-                val frac = ((yPx - thumbHeightPx / 2f) / scrollableTrackPx).coerceIn(0f, 1f)
-                val visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-                val maxFirstIndex = (totalItems - visibleCount).coerceAtLeast(0)
-                val targetIndex = (frac * maxFirstIndex).roundToInt().coerceIn(0, maxFirstIndex)
+            val displayedFraction = if (isDragging) dragFraction else metrics.scrollFraction
+            val thumbTopPx = (scrollableTrackPx * displayedFraction.coerceIn(0f, 1f)).roundToInt()
+
+            fun applyScrollFraction(frac: Float) {
+                val m = latestMetrics
+                val clamped = frac.coerceIn(0f, 1f)
+                val safeTotal = m.totalItems
+                if (safeTotal <= 0) return
+
                 scope.launch {
-                    gridState.scrollToItem(targetIndex)
+                    when {
+                        clamped <= 0.004f -> gridState.scrollToItem(0, 0)
+                        clamped >= 0.996f -> gridState.scrollToItem((safeTotal - 1).coerceAtLeast(0), 100000)
+                        else -> {
+                            val safeHeaders = fullWidthHeaderCount.coerceIn(0, safeTotal)
+                            val targetScrollPx = clamped * m.maxScrollPx
+                            val yInContent = (targetScrollPx - m.beforePadPx).coerceAtLeast(0f)
+                            val headerStep = (m.headerHeightPx + m.spacingPx).coerceAtLeast(1f)
+                            val bookStep = (m.bookHeightPx + m.spacingPx).coerceAtLeast(1f)
+                            val headersTotalPx = safeHeaders * headerStep
+
+                            if (safeHeaders > 0 && yInContent < headersTotalPx) {
+                                val headerIdx = (yInContent / headerStep).toInt().coerceIn(0, safeHeaders - 1)
+                                val offsetInHeader = (yInContent - headerIdx * headerStep).roundToInt().coerceAtLeast(0)
+                                gridState.scrollToItem(headerIdx, offsetInHeader)
+                            } else {
+                                val yInBooks = (yInContent - headersTotalPx).coerceAtLeast(0f)
+                                val bookRowIdx = (yInBooks / bookStep).toInt().coerceAtLeast(0)
+                                val offsetInRow = (yInBooks - bookRowIdx * bookStep).roundToInt().coerceAtLeast(0)
+                                val itemIdx = (safeHeaders + bookRowIdx * columns).coerceIn(0, safeTotal - 1)
+                                gridState.scrollToItem(itemIdx, offsetInRow)
+                            }
+                        }
+                    }
                 }
+            }
+
+            fun fractionFromTouchY(yPx: Float): Float {
+                return ((yPx - thumbHeightPx / 2f) / scrollableTrackPx).coerceIn(0f, 1f)
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .width(34.dp)
-                    .pointerInput(totalItems, scrollableTrackPx) {
+                    .width(36.dp)
+                    .pointerInput(scrollableTrackPx) {
                         detectTapGestures { offset ->
-                            scrollToY(offset.y)
+                            val frac = fractionFromTouchY(offset.y)
+                            applyScrollFraction(frac)
                         }
                     }
-                    .pointerInput(totalItems, scrollableTrackPx) {
+                    .pointerInput(scrollableTrackPx) {
                         detectVerticalDragGestures(
-                            onDragStart = { offset -> scrollToY(offset.y) },
+                            onDragStart = { offset ->
+                                isDragging = true
+                                val frac = fractionFromTouchY(offset.y)
+                                dragFraction = frac
+                                applyScrollFraction(frac)
+                            },
                             onVerticalDrag = { change, _ ->
                                 change.consume()
-                                scrollToY(change.position.y)
-                            }
+                                val frac = fractionFromTouchY(change.position.y)
+                                dragFraction = frac
+                                applyScrollFraction(frac)
+                            },
+                            onDragEnd = { isDragging = false },
+                            onDragCancel = { isDragging = false }
                         )
                     }
                     .testTag("reorder_pill_scrollbar"),

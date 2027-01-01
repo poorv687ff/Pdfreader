@@ -160,13 +160,15 @@ fun FolderDetailScreen(
 
     val latestGridContainerOffset by rememberUpdatedState(gridContainerOffsetInRoot)
 
-    // Hold over another PDF cover for 1 second -> shift it right/down-left and show faded cover slot!
+    var placeholderSlotRect by remember { mutableStateOf<Rect?>(null) }
+
+    // Hold over another PDF cover for 0.4 seconds -> shift it right/down-left and show faded cover slot!
     LaunchedEffect(hoveredBookId, draggingBook?.id) {
         val active = draggingBook ?: return@LaunchedEffect
         val targetId = hoveredBookId ?: return@LaunchedEffect
         if (targetId == active.id) return@LaunchedEffect
 
-        delay(1000L)
+        delay(400L)
 
         if (draggingBook?.id != active.id || latestHoveredBookId != targetId) return@LaunchedEffect
         val targetRawIdx = reorderList.indexOfFirst { it.id == targetId }
@@ -175,12 +177,16 @@ fun FolderDetailScreen(
         val curIdx = reorderList.indexOfFirst { it.id == active.id }
         if (curIdx == targetRawIdx) return@LaunchedEffect
 
+        // Capture the target slot rect BEFORE animating the target card out of this slot
+        val slotRect = cardBounds[targetId]
         if (curIdx >= 0) {
             reorderList.removeAt(curIdx)
         }
         val insertIdx = reorderList.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
         reorderList.add(insertIdx, active)
         placeholderIndex = insertIdx
+        placeholderSlotRect = slotRect
+        hoveredBookId = null
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
@@ -217,6 +223,7 @@ fun FolderDetailScreen(
         originalSnapshot = reorderList.toList()
         draggingBook = book
         placeholderIndex = null
+        placeholderSlotRect = null
         hoveredBookId = null
         dragPointerRoot = startRoot
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -227,11 +234,27 @@ fun FolderDetailScreen(
 
     fun updateDraggingBook(pointerRoot: Offset) {
         dragPointerRoot = pointerRoot
+        val active = draggingBook ?: return
+
+        // If a faded placeholder is currently showing, keep it steady while finger stays inside that slot;
+        // the instant finger moves AWAY, remove the placeholder so shifted PDFs slide right back forward!
+        if (placeholderIndex != null) {
+            val slot = placeholderSlotRect
+            if (slot != null && slot.inflate(6f).contains(pointerRoot)) {
+                hoveredBookId = null
+                return
+            } else {
+                reorderList.removeAll { it.id == active.id }
+                placeholderIndex = null
+                placeholderSlotRect = null
+            }
+        }
+
         hoveredBookId = findHoveredFolderBookId(
             pointerRoot = pointerRoot,
             bounds = cardBounds,
             allowedIds = visibleBookIds(),
-            excludeId = draggingBook?.id
+            excludeId = active.id
         )
     }
 
@@ -244,6 +267,7 @@ fun FolderDetailScreen(
         draggingBook = null
         hoveredBookId = null
         placeholderIndex = null
+        placeholderSlotRect = null
     }
 
     fun cancelDraggingBook() {
@@ -254,6 +278,7 @@ fun FolderDetailScreen(
         draggingBook = null
         hoveredBookId = null
         placeholderIndex = null
+        placeholderSlotRect = null
     }
 
     BackHandler {
@@ -325,7 +350,7 @@ fun FolderDetailScreen(
                         text = when {
                             isSelectingForTranslate -> "Tap any PDF to translate to Hindi"
                             isMultiSelectMode -> "Tap PDFs to select"
-                            isReorderMode -> "Drag = or hold cover, pause 1s over PDF"
+                            isReorderMode -> "Drag = or hold cover, pause 0.4s over PDF"
                             books.size == 1 -> "1 PDF"
                             else -> "${books.size} PDFs"
                         },
@@ -700,6 +725,8 @@ fun FolderDetailScreen(
                                 gridState = gridState,
                                 thumbColor = MaterialTheme.colorScheme.primary,
                                 trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                columns = 2,
+                                fullWidthHeaderCount = 0,
                                 modifier = Modifier
                                     .width(42.dp)
                                     .fillMaxHeight()

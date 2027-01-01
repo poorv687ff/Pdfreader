@@ -94,7 +94,7 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val isDragModeEnabled by viewModel.isDragModeEnabled.collectAsStateWithLifecycle()
     val isSelectingForTranslate by viewModel.isSelectingForTranslate.collectAsStateWithLifecycle()
-    val translationProgress by viewModel.translationProgress.collectAsStateWithLifecycle()
+    val translationJobs by viewModel.translationJobs.collectAsStateWithLifecycle()
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderBooks by viewModel.openedFolderBooks.collectAsStateWithLifecycle()
@@ -258,7 +258,11 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                             getCoverPath = viewModel::getCoverFilePath,
                             onBack = viewModel::closeFolder,
                             onOpenBook = viewModel::openReader,
-                            onSelectForTranslate = viewModel::translateBookToHindi,
+                            onSelectForTranslate = { book ->
+                                runWithOptionalNotificationPermission {
+                                    viewModel.translateBookToHindi(book)
+                                }
+                            },
                             onRenameBook = viewModel::renameBook,
                             onDeleteBook = viewModel::deleteBook,
                             onDeleteBooks = viewModel::deleteBooks,
@@ -288,8 +292,12 @@ fun FlipShelfApp(viewModel: MainViewModel) {
 
                         MainTab.TRANSLATE -> {
                             TranslateScreen(
-                                progressState = translationProgress,
-                                onSelectPdfClick = viewModel::startSelectPdfForTranslation
+                                jobs = translationJobs,
+                                onSelectPdfClick = viewModel::startSelectPdfForTranslation,
+                                onPauseJob = viewModel::pauseTranslationJob,
+                                onResumeJob = viewModel::resumeTranslationJob,
+                                onCancelJob = viewModel::cancelTranslationJob,
+                                onDismissCompleted = viewModel::dismissCompletedTranslationJob
                             )
                         }
 
@@ -309,7 +317,11 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 onDeleteFolder = { id -> viewModel.tryDeleteFolder(id) },
                                 onOpenFolder = viewModel::openFolder,
                                 onOpenBook = viewModel::openReader,
-                                onSelectForTranslate = viewModel::translateBookToHindi,
+                                onSelectForTranslate = { book ->
+                                    runWithOptionalNotificationPermission {
+                                        viewModel.translateBookToHindi(book)
+                                    }
+                                },
                                 onCancelSelectTranslate = viewModel::cancelSelectForTranslation,
                                 onRenameBook = viewModel::renameBook,
                                 onDeleteBook = viewModel::deleteBook,

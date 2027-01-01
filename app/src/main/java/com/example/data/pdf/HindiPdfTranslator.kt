@@ -2,6 +2,7 @@ package com.example.data.pdf
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -29,6 +30,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.io.FileOutputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -46,17 +50,20 @@ private data class ParagraphUnit(
     val medianLineHeight: Float
 )
 
+sealed interface TranslationCheckpointResult {
+    data class Completed(val book: PdfBookEntity) : TranslationCheckpointResult
+    data class Paused(val completedPages: Int) : TranslationCheckpointResult
+    data class Failed(val errorMessage: String, val completedPages: Int) : TranslationCheckpointResult
+}
+
 /**
  * Offline Google Translate–style PDF translator powered by:
  *  - ML Kit Text Recognition (on-device layout & line detection)
- *  - ML Kit Translation (official Google on-device EN → HI neural model)
+ *  - ML Kit Translation (official Google on-device EN -> HI neural model)
+ *  - [HindiGlossaryAndStyle] (protects story names/ranks/monsters & softens Hindi into everyday speech)
  *
- * Requires ZERO Firebase setup, ZERO API keys, and preserves:
- *  - Exact page count and page dimensions
- *  - Exact illustrations, decorative numbers, and footers untouched
- *  - Exact background & foreground text colors (sampled per paragraph)
- *  - Exact bold weight, starting (left, top) position, and paragraph gaps
- *  - Pages with no translatable text are copied verbatim
+ * Supports atomic per-page disk checkpoints so translation can continue cleanly even if the app
+ * is swiped away, killed by Android, or the phone switches off mid-book.
  */
 class HindiPdfTranslator(private val context: Context) {
 
@@ -122,93 +129,196 @@ class HindiPdfTranslator(private val context: Context) {
                 }
         }
 
-    suspend fun translateBookToHindi(
-        sourceBook: PdfBookEntity,
+    /**
+     * Translates [sourceTitle]/[sourceFileName] with per-page checkpointing inside [jobDir].
+     * Already-saved pages are skipped automatically on resume after app close or phone restart.
+     */
+    suspend fun translateBookWithCheckpoints(
+        jobDir: File,
+        sourceTitle: String,
+        sourceFileName: String,
+        totalPagesRaw: Int,
         pdfPageEngine: PdfPageEngine,
-        onProgress: (progressPct: Int, etaSeconds: Int, detail: String) -> Unit
-    ): Result<PdfBookEntity> = withContext(Dispatchers.IO) {
-        val totalPages = sourceBook.pageCount.coerceAtLeast(1)
-        val ts = System.currentTimeMillis()
-        val outFileName = "hindi_${ts}.pdf"
-        val outCoverName = "cover_hindi_${ts}.jpg"
-        val outFile = pdfPageEngine.getPdfFile(outFileName)
+        shouldStop: () -> Boolean,
+        onProgress: (completedPages: Int, progressPct: Int, etaSeconds: Int, detail: String) -> Unit
+    ): TranslationCheckpointResult = withContext(Dispatchers.IO) {
+        jobDir.mkdirs()
+        val totalPages = totalPagesRaw.coerceAtLeast(1)
+        val dimsFile = File(jobDir, "dims.json")
+        val dimsJson = loadDimsJson(dimsFile)
+        var completedPages = countCheckpointedPages(jobDir, totalPages, dimsJson)
+
+        fun pageImageFile(pageNum: Int): File =
+            File(jobDir, "page_${pageNum.toString().padStart(4, '0')}.jpg")
 
         try {
-            // Step 1: Ensure Google on-device EN->HI model is ready (downloads once ~30 MB)
+            if (!pdfPageEngine.getPdfFile(sourceFileName).exists()) {
+                return@withContext TranslationCheckpointResult.Failed(
+                    errorMessage = "Original PDF file was removed from My Books.",
+                    completedPages = completedPages
+                )
+            }
+
+            if (shouldStop()) {
+                return@withContext TranslationCheckpointResult.Paused(completedPages)
+            }
+
             val alreadyDownloaded = isHindiModelDownloaded()
             if (!alreadyDownloaded) {
+                val initPct = ((completedPages.toFloat() / totalPages.toFloat()) * 90f).toInt().coerceIn(2, 92)
                 onProgress(
-                    2,
-                    ((totalPages * 0.45f) + 12f).toInt(),
-                    "Downloading Google Hindi pack (one-time ~30 MB)..."
+                    completedPages,
+                    initPct,
+                    (((totalPages - completedPages) * 0.45f) + 12f).toInt(),
+                    "Downloading Hindi pack (one-time ~30 MB)..."
                 )
             } else {
+                val initPct = (4 + (completedPages.toFloat() / totalPages.toFloat()) * 90f).toInt().coerceIn(4, 94)
+                val msg = if (completedPages > 0) {
+                    "Resuming from page ${completedPages + 1} of $totalPages..."
+                } else {
+                    "Preparing \"$sourceTitle\"..."
+                }
                 onProgress(
-                    3,
-                    (totalPages * 0.40f).toInt().coerceAtLeast(1),
-                    "Preparing \"${sourceBook.title}\"..."
+                    completedPages,
+                    initPct,
+                    ((totalPages - completedPages) * 0.42f).toInt().coerceAtLeast(1),
+                    msg
                 )
             }
 
             ensureModelReady()
 
-            val outDoc = PdfDocument()
-            val startMs = System.currentTimeMillis()
+            val sessionStartMs = System.currentTimeMillis()
+            var sessionPagesDone = 0
 
+            for (pageNum in 1..totalPages) {
+                if (shouldStop()) {
+                    return@withContext TranslationCheckpointResult.Paused(completedPages)
+                }
+
+                val outImg = pageImageFile(pageNum)
+                val key = pageNum.toString()
+                if (outImg.exists() && outImg.length() > 100L && dimsJson.has(key)) {
+                    // Already checkpointed safely before interruption — skip!
+                    continue
+                }
+
+                val elapsedMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1L)
+                val avgPerPageMs = if (sessionPagesDone > 0) elapsedMs.toFloat() / sessionPagesDone else 480f
+                val remainingPages = (totalPages - completedPages).coerceAtLeast(1)
+                val etaSec = ((remainingPages * avgPerPageMs) / 1000f).toInt().coerceAtLeast(1)
+                val pct = (4 + ((completedPages.toFloat() / totalPages.toFloat()) * 90f)).toInt().coerceIn(4, 94)
+                onProgress(completedPages, pct, etaSec, "Translating page $pageNum of $totalPages...")
+
+                val (pageWPt, pageHPt) = pdfPageEngine.getPageDimensionsPt(sourceFileName, pageNum)
+                val pageBitmap = pdfPageEngine.renderPageForOcr(
+                    fileName = sourceFileName,
+                    pageNumber = pageNum,
+                    targetWidth = 1240
+                )
+
+                val bitmapToSave: Bitmap = if (pageBitmap != null) {
+                    try {
+                        renderTranslatedPageInPlace(pageBitmap)
+                    } catch (ce: CancellationException) {
+                        if (!pageBitmap.isRecycled) pageBitmap.recycle()
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Page $pageNum translation failed; keeping original page", e)
+                    }
+                    pageBitmap
+                } else {
+                    Bitmap.createBitmap(800, 1130, Bitmap.Config.ARGB_8888).apply {
+                        Canvas(this).drawColor(Color.WHITE)
+                    }
+                }
+
+                // Atomic save: write temp -> rename so power-off never corrupts a saved page
+                val tmpImg = File(jobDir, "${outImg.name}.tmp")
+                try {
+                    FileOutputStream(tmpImg).use { fos ->
+                        bitmapToSave.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                        fos.fd.sync()
+                    }
+                    if (!tmpImg.renameTo(outImg)) {
+                        tmpImg.copyTo(outImg, overwrite = true)
+                        tmpImg.delete()
+                    }
+                } finally {
+                    if (!bitmapToSave.isRecycled) bitmapToSave.recycle()
+                }
+
+                val arr = JSONArray().put(pageWPt).put(pageHPt)
+                dimsJson.put(key, arr)
+                saveDimsJsonAtomic(dimsFile, dimsJson)
+
+                completedPages = max(completedPages + 1, countCheckpointedPages(jobDir, totalPages, dimsJson))
+                sessionPagesDone++
+            }
+
+            if (shouldStop()) {
+                return@withContext TranslationCheckpointResult.Paused(completedPages)
+            }
+
+            // All pages checkpointed! Stitch into the final Hindi PDF atomically.
+            onProgress(totalPages, 96, 2, "Saving Hindi PDF...")
+            val ts = System.currentTimeMillis()
+            val outFileName = "hindi_${ts}.pdf"
+            val outCoverName = "cover_hindi_${ts}.jpg"
+            val outFile = pdfPageEngine.getPdfFile(outFileName)
+            val tmpPdf = File(outFile.parentFile, "${outFile.name}.tmp")
+
+            val outDoc = PdfDocument()
             try {
                 for (pageNum in 1..totalPages) {
-                    val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                    val pagesDone = pageNum - 1
-                    val avgPerPageMs = if (pagesDone > 0) elapsedMs.toFloat() / pagesDone else 450f
-                    val remainingSec = (((totalPages - pagesDone) * avgPerPageMs) / 1000f).toInt().coerceAtLeast(1)
-                    val pct = (4 + ((pagesDone.toFloat() / totalPages.toFloat()) * 90f)).toInt().coerceIn(4, 94)
-                    onProgress(pct, remainingSec, "Translating page $pageNum of $totalPages...")
-
-                    val (pageWPt, pageHPt) = pdfPageEngine.getPageDimensionsPt(sourceBook.fileName, pageNum)
-                    val pageBitmap = pdfPageEngine.renderPageForOcr(
-                        fileName = sourceBook.fileName,
-                        pageNumber = pageNum,
-                        targetWidth = 1240
-                    )
+                    val imgFile = pageImageFile(pageNum)
+                    val dimArr = dimsJson.optJSONArray(pageNum.toString())
+                    val pageWPt = (dimArr?.optInt(0, 595) ?: 595).coerceAtLeast(100)
+                    val pageHPt = (dimArr?.optInt(1, 842) ?: 842).coerceAtLeast(100)
 
                     val pageInfo = PdfDocument.PageInfo.Builder(pageWPt, pageHPt, pageNum).create()
                     val outPage = outDoc.startPage(pageInfo)
                     try {
-                        val pdfCanvas = outPage.canvas
-                        if (pageBitmap != null) {
-                            try {
-                                renderTranslatedPageInPlace(pageBitmap)
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Page $pageNum translation failed; copying original", e)
-                            }
+                        val canvas = outPage.canvas
+                        val bmp = if (imgFile.exists()) {
+                            runCatching { BitmapFactory.decodeFile(imgFile.absolutePath) }.getOrNull()
+                        } else null
+                        if (bmp != null) {
                             val dst = RectF(0f, 0f, pageWPt.toFloat(), pageHPt.toFloat())
                             val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-                            pdfCanvas.drawBitmap(pageBitmap, null, dst, bmpPaint)
-                            if (!pageBitmap.isRecycled) pageBitmap.recycle()
+                            canvas.drawBitmap(bmp, null, dst, bmpPaint)
+                            if (!bmp.isRecycled) bmp.recycle()
                         } else {
-                            pdfCanvas.drawColor(Color.WHITE)
+                            canvas.drawColor(Color.WHITE)
                         }
                     } finally {
                         outDoc.finishPage(outPage)
                     }
                 }
 
-                onProgress(96, 1, "Saving Hindi PDF...")
-                FileOutputStream(outFile).use { fos ->
+                FileOutputStream(tmpPdf).use { fos ->
                     outDoc.writeTo(fos)
+                    fos.fd.sync()
                 }
             } finally {
                 outDoc.close()
             }
 
+            if (!tmpPdf.renameTo(outFile)) {
+                tmpPdf.copyTo(outFile, overwrite = true)
+                tmpPdf.delete()
+            }
+
             val (writtenCount, coverFile) = pdfPageEngine.extractMetadataAndCover(outFile, outCoverName)
-            val hindiTitle = buildHindiTitle(sourceBook.title)
+            val hindiTitle = buildHindiTitle(sourceTitle)
 
-            onProgress(100, 0, "Done!")
+            // Clean up checkpoint cache once final PDF is safely stored
+            runCatching { jobDir.deleteRecursively() }
 
-            Result.success(
+            onProgress(totalPages, 100, 0, "Saved in My Books!")
+
+            TranslationCheckpointResult.Completed(
                 PdfBookEntity(
                     title = hindiTitle,
                     fileName = outFileName,
@@ -222,28 +332,52 @@ class HindiPdfTranslator(private val context: Context) {
                 )
             )
         } catch (ce: CancellationException) {
-            outFile.delete()
             throw ce
         } catch (e: Exception) {
-            outFile.delete()
-            Log.e(TAG, "Translation failed", e)
+            Log.e(TAG, "Checkpointed translation failed", e)
             val msg = if (!isHindiModelDownloaded()) {
-                "Could not download Hindi language pack. Check your internet once and try again."
+                "Could not download Hindi language pack. Turn on internet once and tap Resume."
             } else {
-                e.localizedMessage ?: "Translation failed. Please try again."
+                e.localizedMessage ?: "Translation paused. Tap Resume to continue."
             }
-            Result.failure(Exception(msg))
+            TranslationCheckpointResult.Failed(msg, completedPages)
+        }
+    }
+
+    private fun countCheckpointedPages(jobDir: File, totalPages: Int, dimsJson: JSONObject): Int {
+        var count = 0
+        for (p in 1..totalPages) {
+            val f = File(jobDir, "page_${p.toString().padStart(4, '0')}.jpg")
+            if (f.exists() && f.length() > 100L && dimsJson.has(p.toString())) {
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun loadDimsJson(file: File): JSONObject {
+        if (!file.exists()) return JSONObject()
+        return runCatching { JSONObject(file.readText()) }.getOrDefault(JSONObject())
+    }
+
+    private fun saveDimsJsonAtomic(file: File, json: JSONObject) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        runCatching {
+            tmp.writeText(json.toString())
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
         }
     }
 
     /**
      * Modifies [bitmap] in-place like Google Translate Lens:
      *  - Splits OCR blocks cleanly at true paragraph gaps
-     *  - Skips pure decorative numbers/symbols & leaves illustrations completely intact
-     *  - Samples each paragraph's real background color, ink color, and boldness
-     *  - Erases only tight line rectangles (preserving illustrations)
-     *  - Draws translated Hindi starting at the exact original (left, top) coordinate
-     *    matching size, color, bold weight, and vertical paragraph gaps!
+     *  - Skips pure decorative numbers/symbols & leaves illustrations intact
+     *  - Samples real background color, ink color, and boldness per paragraph
+     *  - Protects character names, ranks, and monsters via [HindiGlossaryAndStyle]
+     *  - Converts stiff textbook Hindi into natural everyday conversational Hindi
      */
     private suspend fun renderTranslatedPageInPlace(bitmap: Bitmap) {
         val visionText = recognizePage(bitmap)
@@ -252,32 +386,26 @@ class HindiPdfTranslator(private val context: Context) {
         val bmpW = bitmap.width
         val bmpH = bitmap.height
 
-        // 1. Collect paragraph units preserving real paragraph gaps
         val paragraphs = mutableListOf<ParagraphUnit>()
         for (block in visionText.textBlocks) {
             paragraphs.addAll(splitBlockIntoParagraphs(block, bmpW, bmpH))
         }
 
-        // Keep only paragraphs with actual translatable letters (skip lone numbers like "1" or footer "{ 16 }")
         val translatable = paragraphs.filter { unit ->
             val letterCount = unit.text.count { it.isLetter() }
             letterCount >= 2 && !isLikelyFooterPageNumber(unit, bmpH)
         }
 
-        // No text on this page -> leave the original bitmap 100% untouched!
         if (translatable.isEmpty()) return
 
-        // Sort top-to-bottom, left-to-right
         val sorted = translatable.sortedWith { a, b ->
             val dy = a.bounds.top - b.bounds.top
             if (abs(dy) > (a.medianLineHeight * 0.45f).toInt()) dy else a.bounds.left - b.bounds.left
         }
 
-        // Determine page's right-most content margin for safe breathing room on short lines/headings
         val pageContentRight = (sorted.maxOfOrNull { it.bounds.right } ?: (bmpW * 0.90f).toInt())
             .coerceIn((bmpW * 0.55f).toInt(), (bmpW * 0.95f).toInt())
 
-        // 2. Sample style (bgColor, fgColor, isBold) BEFORE erasing anything from the bitmap
         data class StyledParagraph(
             val unit: ParagraphUnit,
             val bgColor: Int,
@@ -290,17 +418,21 @@ class HindiPdfTranslator(private val context: Context) {
             StyledParagraph(unit, bg, fg, bold)
         }
 
-        // 3. Translate every paragraph with Google ML Kit On-Device Translation (EN -> HI)
+        // Mask protected story terms -> ML Kit EN->HI -> Restore + conversational Hindi smoothing
         val translatedTexts = styledList.map { styled ->
             val cleaned = cleanEnglishForTranslation(styled.unit.text)
-            val result = runCatching { translateParagraph(cleaned).trim() }.getOrDefault(cleaned)
-            if (result.isBlank()) cleaned else result
+            val (masked, tokenMap) = HindiGlossaryAndStyle.maskProtectedTerms(cleaned)
+            val rawResult = runCatching { translateParagraph(masked).trim() }.getOrDefault(cleaned)
+            if (rawResult.isBlank()) {
+                cleaned
+            } else {
+                HindiGlossaryAndStyle.restoreAndNaturalize(rawResult, tokenMap)
+            }
         }
 
         val canvas = Canvas(bitmap)
         val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
-        // 4. Erase ONLY each paragraph's tight line bounding boxes (never wipes surrounding art!)
         for (styled in styledList) {
             erasePaint.color = styled.bgColor
             for (lineBox in styled.unit.lineBoxes) {
@@ -316,7 +448,6 @@ class HindiPdfTranslator(private val context: Context) {
             }
         }
 
-        // 5. Render each translated Hindi paragraph at exact original (left, top), color, size & gap!
         for (i in styledList.indices) {
             val styled = styledList[i]
             val unit = styled.unit
@@ -325,7 +456,6 @@ class HindiPdfTranslator(private val context: Context) {
             val startX = unit.bounds.left.toFloat().coerceIn(0f, (bmpW - 30).toFloat())
             val startY = unit.bounds.top.toFloat().coerceIn(0f, (bmpH - 20).toFloat())
 
-            // Check if another paragraph exists to the RIGHT on the same horizontal band (multi-column guard)
             val neighborRight = styledList
                 .filterIndexed { j, other ->
                     j != i &&
@@ -339,7 +469,6 @@ class HindiPdfTranslator(private val context: Context) {
                 max(unit.bounds.width(), (bmpW * 0.18f).toInt())
             ).coerceAtMost((bmpW - startX.toInt()).coerceAtLeast(40))
 
-            // Check next paragraph strictly BELOW this one so paragraph gaps remain intact!
             val nextBelow = styledList
                 .filterIndexed { j, other ->
                     j != i &&
@@ -355,7 +484,6 @@ class HindiPdfTranslator(private val context: Context) {
                 (bmpH - startY - 12f).coerceAtLeast(unit.bounds.height().toFloat())
             }
 
-            // Initial font size matched visually to the original English line height
             var textSize = (unit.medianLineHeight * 0.86f).coerceIn(14f, 96f)
             val minSize = max(textSize * 0.60f, 12f)
 
@@ -366,7 +494,6 @@ class HindiPdfTranslator(private val context: Context) {
             }
 
             var layout = buildStaticLayout(hiText, textPaint, targetWidth)
-            // Only shrink gently when Hindi overflows into the gap before the next paragraph!
             while (layout.height > maxAllowedHeight && textSize > minSize) {
                 textSize = (textSize * 0.93f).coerceAtLeast(minSize)
                 textPaint.textSize = textSize
@@ -391,10 +518,6 @@ class HindiPdfTranslator(private val context: Context) {
             .build()
     }
 
-    /**
-     * Splits a single ML Kit [Text.TextBlock] whenever there is a noticeable blank vertical gap
-     * between consecutive lines, ensuring paragraphs keep their exact original spacing!
-     */
     private fun splitBlockIntoParagraphs(
         block: Text.TextBlock,
         bmpW: Int,
@@ -423,7 +546,6 @@ class HindiPdfTranslator(private val context: Context) {
             val prev = current.last().second
             val next = lines[idx].second
             val vGap = next.top - prev.bottom
-            // Also split if a line starts dramatically lower OR is a distinct heading line with different height
             val heightRatio = max(current.last().third, lines[idx].third) /
                 min(current.last().third, lines[idx].third).coerceAtLeast(1f)
             if (vGap > paraGapThreshold || heightRatio > 1.38f) {
@@ -454,9 +576,6 @@ class HindiPdfTranslator(private val context: Context) {
         }
     }
 
-    /**
-     * Rejoins hyphenated line-wraps like "be- havior" or "some- thing" so translation reads naturally.
-     */
     private fun cleanEnglishForTranslation(raw: String): String {
         return raw
             .replace(Regex("([A-Za-z])-\\s+([A-Za-z])"), "$1$2")
@@ -471,16 +590,11 @@ class HindiPdfTranslator(private val context: Context) {
         return alnum.length <= 4 && alnum.all { it.isDigit() }
     }
 
-    /**
-     * Samples median background color (ring just outside the text), median foreground ink color
-     * (strongest contrasting pixels inside the line boxes), and boldness (ink stroke density).
-     */
     private fun sampleParagraphStyle(bitmap: Bitmap, unit: ParagraphUnit): Triple<Int, Int, Boolean> {
         val w = bitmap.width
         val h = bitmap.height
         val box = unit.bounds
 
-        // 1. Sample background pixels along a clean border ring around the paragraph
         val bgRs = ArrayList<Int>(64)
         val bgGs = ArrayList<Int>(64)
         val bgBs = ArrayList<Int>(64)
@@ -514,7 +628,6 @@ class HindiPdfTranslator(private val context: Context) {
         val bgG = Color.green(bgColor)
         val bgB = Color.blue(bgColor)
 
-        // 2. Sample foreground ink pixels inside tight line boxes (keep strongest contrast pixels)
         val inkCandidates = ArrayList<Pair<Float, Int>>(256)
         var totalSamples = 0
         var inkHits = 0
@@ -547,7 +660,6 @@ class HindiPdfTranslator(private val context: Context) {
         val fgColor = if (inkCandidates.isEmpty()) {
             if (luminance(bgColor) > 0.5f) Color.rgb(18, 18, 22) else Color.WHITE
         } else {
-            // Take top 45% highest-contrast ink pixels so anti-aliased edge pixels don't wash out color!
             inkCandidates.sortByDescending { it.first }
             val takeN = max(1, (inkCandidates.size * 0.45f).toInt())
             val rs = ArrayList<Int>(takeN)

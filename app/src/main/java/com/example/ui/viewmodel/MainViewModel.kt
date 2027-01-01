@@ -12,9 +12,10 @@ import com.example.data.model.PdfBookEntity
 import com.example.data.model.ReadingType
 import com.example.data.model.ThemeMode
 import com.example.data.pdf.BackupManager
-import com.example.data.pdf.HindiPdfTranslator
 import com.example.data.pdf.PageFlipSoundPlayer
 import com.example.data.pdf.PdfPageEngine
+import com.example.data.pdf.TranslationJob
+import com.example.data.pdf.TranslationJobManager
 import com.example.data.repository.LibraryRepository
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,16 +41,6 @@ data class TransferProgressState(
     val progress: Int = 0
 )
 
-data class TranslationProgressState(
-    val isActive: Boolean = false,
-    val sourceTitle: String = "",
-    val progress: Int = 0,
-    val etaSeconds: Int = 0,
-    val detail: String = "",
-    val lastCompletedTitle: String? = null,
-    val errorMessage: String? = null
-)
-
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = FlipShelfDatabase.getInstance(application)
@@ -63,7 +54,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pdfPageEngine = pdfPageEngine
     )
     private val backupManager = BackupManager(application, pdfPageEngine)
-    private val hindiTranslator = HindiPdfTranslator(application)
+    private val translationJobManager = TranslationJobManager.getInstance(application)
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -173,8 +164,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSelectingForTranslate = MutableStateFlow(false)
     val isSelectingForTranslate: StateFlow<Boolean> = _isSelectingForTranslate.asStateFlow()
 
-    private val _translationProgress = MutableStateFlow(TranslationProgressState())
-    val translationProgress: StateFlow<TranslationProgressState> = _translationProgress.asStateFlow()
+    val translationJobs: StateFlow<List<TranslationJob>> = translationJobManager.jobs
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -195,6 +185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsRepository.markStarterPdfsRemoved()
             }
         }
+        // Automatically resume any pending/interrupted background Hindi PDF translation jobs!
+        translationJobManager.resumePendingIfAny()
     }
 
     fun selectTab(tab: MainTab) {
@@ -220,48 +212,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _openedFolderId.value = null
         _selectedTab.value = MainTab.TRANSLATE
 
-        if (_translationProgress.value.isActive) return
-
-        viewModelScope.launch {
-            val initialEta = ((book.pageCount * 450L) / 1000L).toInt().coerceAtLeast(1)
-            _translationProgress.value = TranslationProgressState(
-                isActive = true,
-                sourceTitle = book.title,
-                progress = 2,
-                etaSeconds = initialEta,
-                detail = "Preparing \"${book.title}\"..."
-            )
-
-            val result = hindiTranslator.translateBookToHindi(
-                sourceBook = book,
-                pdfPageEngine = pdfPageEngine
-            ) { pct, eta, detail ->
-                _translationProgress.value = TranslationProgressState(
-                    isActive = true,
-                    sourceTitle = book.title,
-                    progress = pct,
-                    etaSeconds = eta,
-                    detail = detail
-                )
-            }
-
-            val created = result.getOrNull()
-            if (created != null) {
-                libraryRepository.insertTranslatedBook(created)
-                _translationProgress.value = TranslationProgressState(
-                    isActive = false,
-                    lastCompletedTitle = created.title
-                )
-                _messages.tryEmit("Added \"${created.title}\" to My Books")
-            } else {
-                val errMsg = result.exceptionOrNull()?.message ?: "Translation failed."
-                _translationProgress.value = TranslationProgressState(
-                    isActive = false,
-                    errorMessage = errMsg
-                )
-                _messages.tryEmit(errMsg)
-            }
+        val added = translationJobManager.enqueue(book)
+        if (added) {
+            _messages.tryEmit("Added \"${book.title}\" to translation queue")
+        } else {
+            _messages.tryEmit("\"${book.title}\" is already in the queue")
         }
+    }
+
+    fun pauseTranslationJob(jobId: String) {
+        translationJobManager.pauseJob(jobId)
+    }
+
+    fun resumeTranslationJob(jobId: String) {
+        translationJobManager.resumeJob(jobId)
+    }
+
+    fun cancelTranslationJob(jobId: String) {
+        translationJobManager.cancelAndRemoveJob(jobId)
+    }
+
+    fun dismissCompletedTranslationJob(jobId: String) {
+        translationJobManager.dismissCompleted(jobId)
     }
 
     fun updateSearchQuery(query: String) {

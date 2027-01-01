@@ -170,17 +170,20 @@ fun MyBooksScreen(
     val haptic = LocalHapticFeedback.current
     val folderHitExpandPx = with(density) { 6.dp.toPx() }
 
-    // Hold over a folder for 1 second -> arm drop, vibrate, shrink dragged cover & remove book placeholder!
+    var placeholderSlotRect by remember { mutableStateOf<Rect?>(null) }
+
+    // Hold over a folder for 0.4 seconds -> arm drop, vibrate, shrink dragged cover & remove book placeholder!
     LaunchedEffect(hoveredFolderId, draggingBook?.id) {
         val active = draggingBook
         val targetFolder = hoveredFolderId
         if (targetFolder != null && active != null) {
             isDropShrinkArmed = false
-            delay(1000L)
+            delay(400L)
             if (draggingBook?.id == active.id && latestHoveredFolderId == targetFolder) {
                 isDropShrinkArmed = true
                 displayBooks.removeAll { it.id == active.id }
                 placeholderIndex = null
+                placeholderSlotRect = null
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             }
         } else {
@@ -188,13 +191,13 @@ fun MyBooksScreen(
         }
     }
 
-    // Hold over another PDF cover for 1 second -> shift it right/down-left and show faded placeholder!
+    // Hold over another PDF cover for 0.4 seconds -> shift it right/down-left and show faded placeholder!
     LaunchedEffect(hoveredBookId, hoveredFolderId, draggingBook?.id) {
         val active = draggingBook ?: return@LaunchedEffect
         val targetId = hoveredBookId ?: return@LaunchedEffect
         if (hoveredFolderId != null || targetId == active.id) return@LaunchedEffect
 
-        delay(1000L)
+        delay(400L)
 
         if (draggingBook?.id != active.id || latestHoveredFolderId != null || latestHoveredBookId != targetId) {
             return@LaunchedEffect
@@ -206,12 +209,15 @@ fun MyBooksScreen(
         val currentPlaceholderIdx = displayBooks.indexOfFirst { it.id == active.id }
         if (currentPlaceholderIdx == targetIdxRaw) return@LaunchedEffect
 
+        val slotRect = bookBounds[targetId]
         if (currentPlaceholderIdx >= 0) {
             displayBooks.removeAt(currentPlaceholderIdx)
         }
         val insertIdx = displayBooks.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
         displayBooks.add(insertIdx, active)
         placeholderIndex = insertIdx
+        placeholderSlotRect = slotRect
+        hoveredBookId = null
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
@@ -260,6 +266,7 @@ fun MyBooksScreen(
         originalSnapshot = displayBooks.toList()
         draggingBook = book
         placeholderIndex = null
+        placeholderSlotRect = null
         dragPointerRoot = startRoot
         hoveredFolderId = findHoveredId(
             pointerRoot = startRoot,
@@ -277,6 +284,7 @@ fun MyBooksScreen(
 
     fun updateDraggingBook(pointerRoot: Offset) {
         dragPointerRoot = pointerRoot
+        val active = draggingBook ?: return
         val fId = if (latestSearchQuery.isBlank()) {
             findHoveredId(
                 pointerRoot = pointerRoot,
@@ -286,14 +294,38 @@ fun MyBooksScreen(
             )
         } else null
         hoveredFolderId = fId
-        hoveredBookId = if (fId == null) {
-            findHoveredId(
-                pointerRoot = pointerRoot,
-                bounds = bookBounds,
-                allowedIds = visibleBookIds(),
-                excludeId = draggingBook?.id
-            )
-        } else null
+
+        // If moving over a folder, immediately clear any book placeholder
+        if (fId != null) {
+            if (placeholderIndex != null) {
+                displayBooks.removeAll { it.id == active.id }
+                placeholderIndex = null
+                placeholderSlotRect = null
+            }
+            hoveredBookId = null
+            return
+        }
+
+        // Keep faded placeholder steady while finger remains inside its slot;
+        // remove immediately the moment finger leaves so shifted PDFs slide right back forward!
+        if (placeholderIndex != null) {
+            val slot = placeholderSlotRect
+            if (slot != null && slot.inflate(6f).contains(pointerRoot)) {
+                hoveredBookId = null
+                return
+            } else {
+                displayBooks.removeAll { it.id == active.id }
+                placeholderIndex = null
+                placeholderSlotRect = null
+            }
+        }
+
+        hoveredBookId = findHoveredId(
+            pointerRoot = pointerRoot,
+            bounds = bookBounds,
+            allowedIds = visibleBookIds(),
+            excludeId = active.id
+        )
     }
 
     fun finishDraggingBook() {
@@ -315,6 +347,7 @@ fun MyBooksScreen(
         hoveredFolderId = null
         hoveredBookId = null
         placeholderIndex = null
+        placeholderSlotRect = null
         isDropShrinkArmed = false
     }
 
@@ -538,7 +571,7 @@ fun MyBooksScreen(
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = "Drag any PDF onto a folder to move inside, or hold 1s over another PDF to place it there.",
+                        text = "Drag any PDF onto a folder to move inside, or hold 0.4s over another PDF to place it there.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
@@ -759,6 +792,8 @@ fun MyBooksScreen(
                             gridState = gridState,
                             thumbColor = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            columns = 2,
+                            fullWidthHeaderCount = if (searchQuery.isBlank()) folders.size else 0,
                             modifier = Modifier
                                 .width(40.dp)
                                 .fillMaxHeight()
