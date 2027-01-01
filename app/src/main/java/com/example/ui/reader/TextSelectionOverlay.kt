@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -71,16 +72,19 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+enum class TextSelectionMode {
+    PENCIL,
+    TRANSLATE_PAGE
+}
+
 /**
- * Interactive Pencil-mode text selector, copy, and in-place Hindi translator overlay
- * for single pages or open-book spreads.
+ * Interactive text selector overlay for single pages or open-book spreads.
  *
- * - Single-tap any line to select it immediately; tap another line to expand selection;
- *   or drag across lines to sweep-select.
- * - Floating toolbar offers Copy, Translate (Google Translate style in-place Hindi), and Clear.
- * - Tapping Clear keeps Pencil mode ON, removes the blue selection & selection toolbar,
- *   and preserves any translated Hindi text drawn right over the original English lines.
- * - Turning Pencil mode OFF exits this overlay so the original English text reappears.
+ * - In [TextSelectionMode.PENCIL]: Copy copies text & exits Pencil mode; Translate replaces
+ *   the selected English lines in-place with Hindi and hides the toolbar/selection while keeping
+ *   Pencil mode ON (so turning Pencil OFF restores original English).
+ * - In [TextSelectionMode.TRANSLATE_PAGE]: Shows Done & Cancel buttons; tapping Done opens
+ *   the dedicated full-screen Translate page with the selected text.
  */
 @Composable
 fun TextSelectionOverlay(
@@ -92,7 +96,9 @@ fun TextSelectionOverlay(
     isSpread: Boolean,
     pdfPageEngine: PdfPageEngine,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    mode: TextSelectionMode = TextSelectionMode.PENCIL,
+    onDoneForTranslate: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -207,11 +213,42 @@ fun TextSelectionOverlay(
         else selectedBlocks.joinToString("\n") { it.text }
     }
 
+    fun formatSelectedAsParagraphs(): String {
+        if (selectedBlocks.isEmpty()) return ""
+        val paragraphs = mutableListOf<String>()
+        val bySide = selectedBlocks.groupBy { it.side }
+        for ((_, sideLines) in bySide) {
+            val sorted = sideLines.sortedWith(compareBy({ it.topNorm }, { it.leftNorm }))
+            val heights = sorted.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
+            val medianH = heights[heights.size / 2]
+            val gapThreshold = medianH * 0.52f
+
+            val current = mutableListOf(sorted.first())
+            for (i in 1 until sorted.size) {
+                val prev = current.last()
+                val next = sorted[i]
+                if (next.topNorm - prev.bottomNorm > gapThreshold) {
+                    paragraphs.add(current.joinToString(" ") { it.text })
+                    current.clear()
+                }
+                current.add(next)
+            }
+            if (current.isNotEmpty()) {
+                paragraphs.add(current.joinToString(" ") { it.text })
+            }
+        }
+        return paragraphs.joinToString("\n\n")
+            .replace(Regex("([A-Za-z])-\\s+([A-Za-z])"), "$1$2")
+            .trim()
+    }
+
     fun copySelected() {
         if (selectedText.isEmpty()) return
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Selected PDF Text", selectedText))
-        copiedBanner = true
+        Toast.makeText(context, "Copied!", Toast.LENGTH_SHORT).show()
+        // Copy exits Pencil mode and hides the selection toolbar immediately.
+        onClose()
     }
 
     fun translateSelectedInPlace() {
@@ -285,6 +322,12 @@ fun TextSelectionOverlay(
                 translatedPatches = translatedPatches.filter { existing ->
                     existing.blockIndices.none { it in replacedIndices }
                 } + newPatches
+                // Hide selection highlight & floating toolbar while keeping Pencil mode ON
+                // so the translated Hindi text stays cleanly on the page.
+                if (newPatches.isNotEmpty()) {
+                    rangeStart = null
+                    rangeEnd = null
+                }
             }.onFailure { err ->
                 translateErrorMsg = err.message ?: "Translation failed."
             }
@@ -609,10 +652,10 @@ fun TextSelectionOverlay(
                         }
                         else -> {
                             Text(
-                                text = if (selectedRange == null) {
-                                    "Tap any line • Tap 2nd line or drag"
-                                } else {
-                                    "${selectedRange.count()} line(s) selected"
+                                text = when {
+                                    selectedRange != null -> "${selectedRange.count()} line(s) selected"
+                                    mode == TextSelectionMode.TRANSLATE_PAGE -> "Select text • Tap Done to translate"
+                                    else -> "Tap any line • Tap 2nd line or drag"
                                 },
                                 color = Color.White,
                                 fontSize = 12.5.sp,
@@ -636,7 +679,9 @@ fun TextSelectionOverlay(
             }
         }
 
-        // Bottom floating Copy / Translate / Clear bar (hidden after Clear when Hindi is showing)
+        // Bottom floating bar:
+        //  - PENCIL mode: [ Copy ] [ Translate ] [ Clear ]
+        //  - TRANSLATE_PAGE mode: [ Done ] [ Cancel ]
         val showBottomBar = !isLoading && blocks.isNotEmpty() && !isCleanTranslatedView
         if (showBottomBar) {
             Surface(
@@ -651,99 +696,155 @@ fun TextSelectionOverlay(
                 Row(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (selectedText.isNotEmpty()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.1f),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(enabled = selectedText.isNotEmpty(), onClick = ::copySelected)
-                            .testTag("text_select_copy_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy selected text",
-                                tint = if (selectedText.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.45f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Copy",
-                                color = if (selectedText.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.45f),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
-                    val canTranslate = selectedText.isNotEmpty() && !isTranslating
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = if (canTranslate) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .clickable(enabled = canTranslate, onClick = ::translateSelectedInPlace)
-                            .testTag("text_select_translate_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (isTranslating) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = MonochromeTranslateIcon,
-                                    contentDescription = "Translate selected text to Hindi",
-                                    tint = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Translate",
-                                color = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-
-                    if (selectedRange != null) {
+                    if (mode == TextSelectionMode.TRANSLATE_PAGE) {
+                        val canProceed = selectedText.isNotEmpty()
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = Color.Transparent,
+                            color = if (canProceed) Color(0xFF2563EB) else Color.White.copy(alpha = 0.1f),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(18.dp))
-                                .clickable {
-                                    // Keep Pencil mode ON and preserve translated Hindi patches!
-                                    rangeStart = null
-                                    rangeEnd = null
+                                .clickable(enabled = canProceed) {
+                                    onDoneForTranslate(formatSelectedAsParagraphs())
                                 }
-                                .testTag("text_select_clear_button")
+                                .testTag("translate_select_done_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Done selecting text to translate",
+                                    tint = if (canProceed) Color.White else Color.White.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Done",
+                                    color = if (canProceed) Color.White else Color.White.copy(alpha = 0.45f),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color.White.copy(alpha = 0.12f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(onClick = onClose)
+                                .testTag("translate_select_cancel_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    color = Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (selectedText.isNotEmpty()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(enabled = selectedText.isNotEmpty(), onClick = ::copySelected)
+                                .testTag("text_select_copy_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy selected text",
+                                    tint = if (selectedText.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Copy",
+                                    color = if (selectedText.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.45f),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        val canTranslate = selectedText.isNotEmpty() && !isTranslating
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (canTranslate) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable(enabled = canTranslate, onClick = ::translateSelectedInPlace)
+                                .testTag("text_select_translate_button")
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (isTranslating) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = MonochromeTranslateIcon,
+                                        contentDescription = "Translate selected text to Hindi",
+                                        tint = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Clear",
-                                    color = Color(0xFF93C5FD),
+                                    text = "Translate",
+                                    color = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium
                                 )
+                            }
+                        }
+
+                        if (selectedRange != null) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .clickable {
+                                        // Keep Pencil mode ON and preserve translated Hindi patches!
+                                        rangeStart = null
+                                        rangeEnd = null
+                                    }
+                                    .testTag("text_select_clear_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Clear",
+                                        color = Color(0xFF93C5FD),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }

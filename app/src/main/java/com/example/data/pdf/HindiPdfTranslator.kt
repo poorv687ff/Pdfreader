@@ -139,18 +139,7 @@ class HindiPdfTranslator(private val context: Context) {
         try {
             ensureModelReady()
             val results = sources.map { raw ->
-                val cleaned = cleanEnglishForTranslation(raw)
-                if (cleaned.isBlank()) {
-                    ""
-                } else {
-                    val (masked, tokenMap) = HindiGlossaryAndStyle.maskProtectedTerms(cleaned)
-                    val rawResult = translateParagraph(masked).trim()
-                    if (rawResult.isBlank()) {
-                        cleaned
-                    } else {
-                        HindiGlossaryAndStyle.restoreAndNaturalize(rawResult, tokenMap)
-                    }
-                }
+                translateParagraphAccurately(raw)
             }
             Result.success(results)
         } catch (ce: CancellationException) {
@@ -161,6 +150,63 @@ class HindiPdfTranslator(private val context: Context) {
                 "Connect to internet once to download Hindi pack (~30 MB)."
             } else {
                 e.localizedMessage ?: "Translation failed. Please try again."
+            }
+            Result.failure(Exception(msg))
+        }
+    }
+
+    private val hiToEnTranslator: Translator by lazy {
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(TranslateLanguage.HINDI)
+            .setTargetLanguage(TranslateLanguage.ENGLISH)
+            .build()
+        Translation.getClient(options)
+    }
+
+    /**
+     * Bidirectional offline EN <-> HI text translator for the reader's dedicated Translate page.
+     * For EN -> HI, preserves story names/ranks/monsters and uses natural everyday Hindi.
+     */
+    suspend fun translateBidirectional(
+        source: String,
+        englishToHindi: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleaned = source.trim()
+        if (cleaned.isEmpty()) return@withContext Result.success("")
+        try {
+            val activeTranslator = if (englishToHindi) translator else hiToEnTranslator
+            val conditions = DownloadConditions.Builder().build()
+            suspendCancellableCoroutine<Unit> { cont ->
+                activeTranslator.downloadModelIfNeeded(conditions)
+                    .addOnSuccessListener { if (cont.isActive) cont.resume(Unit) }
+                    .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+            }
+
+            if (englishToHindi) {
+                val paragraphs = cleaned.split(Regex("\n+")).filter { it.isNotBlank() }
+                val outParas = paragraphs.map { para ->
+                    translateParagraphAccurately(para)
+                }
+                Result.success(outParas.joinToString("\n\n"))
+            } else {
+                val paragraphs = cleaned.split(Regex("\n+")).filter { it.isNotBlank() }
+                val outParas = paragraphs.map { para ->
+                    suspendCancellableCoroutine<String> { cont ->
+                        activeTranslator.translate(para.trim())
+                            .addOnSuccessListener { t -> if (cont.isActive) cont.resume(t) }
+                            .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+                    }.trim()
+                }
+                Result.success(outParas.joinToString("\n\n"))
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e(TAG, "Bidirectional translation failed", e)
+            val msg = if (!isHindiModelDownloaded()) {
+                "Connect to internet once to download Hindi pack (~30 MB)."
+            } else {
+                e.localizedMessage ?: "Translation failed. Tap Retry to try again."
             }
             Result.failure(Exception(msg))
         }
@@ -280,7 +326,7 @@ class HindiPdfTranslator(private val context: Context) {
                 val pageBitmap = pdfPageEngine.renderPageForOcr(
                     fileName = sourceFileName,
                     pageNumber = pageNum,
-                    targetWidth = 1240
+                    targetWidth = 1500
                 )
 
                 val bitmapToSave: Bitmap = if (pageBitmap != null) {
@@ -451,10 +497,7 @@ class HindiPdfTranslator(private val context: Context) {
         val bmpW = bitmap.width
         val bmpH = bitmap.height
 
-        val paragraphs = mutableListOf<ParagraphUnit>()
-        for (block in visionText.textBlocks) {
-            paragraphs.addAll(splitBlockIntoParagraphs(block, bmpW, bmpH))
-        }
+        val paragraphs = buildParagraphsFromAllLines(visionText, bmpW, bmpH)
 
         val translatable = paragraphs.filter { unit ->
             val letterCount = unit.text.count { it.isLetter() }
@@ -483,16 +526,9 @@ class HindiPdfTranslator(private val context: Context) {
             StyledParagraph(unit, bg, fg, bold)
         }
 
-        // Mask protected story terms -> ML Kit EN->HI -> Restore + conversational Hindi smoothing
+        // Translate sentence-by-sentence with contraction/negation normalization & casual Hindi smoothing
         val translatedTexts = styledList.map { styled ->
-            val cleaned = cleanEnglishForTranslation(styled.unit.text)
-            val (masked, tokenMap) = HindiGlossaryAndStyle.maskProtectedTerms(cleaned)
-            val rawResult = runCatching { translateParagraph(masked).trim() }.getOrDefault(cleaned)
-            if (rawResult.isBlank()) {
-                cleaned
-            } else {
-                HindiGlossaryAndStyle.restoreAndNaturalize(rawResult, tokenMap)
-            }
+            translateParagraphAccurately(styled.unit.text)
         }
 
         val canvas = Canvas(bitmap)
@@ -583,59 +619,225 @@ class HindiPdfTranslator(private val context: Context) {
             .build()
     }
 
-    private fun splitBlockIntoParagraphs(
-        block: Text.TextBlock,
+    /**
+     * Translates a paragraph sentence-by-sentence through ML Kit EN->HI so the offline neural
+     * model never flips negations on long clauses or drops middle/leading sentences.
+     */
+    private suspend fun translateParagraphAccurately(raw: String): String {
+        val cleaned = cleanEnglishForTranslation(raw)
+        if (cleaned.isBlank()) return ""
+        val sentences = splitIntoSentences(cleaned)
+        if (sentences.isEmpty()) return ""
+
+        val translatedParts = sentences.map { sentence ->
+            val s = sentence.trim()
+            if (s.isEmpty() || s.none { it.isLetter() }) {
+                s
+            } else {
+                val (masked, tokenMap) = HindiGlossaryAndStyle.maskProtectedTerms(s)
+                val rawResult = runCatching { translateParagraph(masked).trim() }.getOrDefault("")
+                if (rawResult.isBlank()) {
+                    // Never drop a sentence or first line on transient error — preserve original!
+                    s
+                } else {
+                    HindiGlossaryAndStyle.restoreAndNaturalize(rawResult, tokenMap)
+                }
+            }
+        }
+        return translatedParts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * Splits English text into clean sentence chunks while preserving closing quotes,
+     * ellipsis ("..."), and common abbreviations ("Mr.", "Mrs.", "Dr.", "St.", "vs.", "etc.").
+     */
+    private fun splitIntoSentences(text: String): List<String> {
+        if (text.length < 70) return listOf(text)
+        val out = mutableListOf<String>()
+        val abbrevs = setOf("mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr.", "vs.", "etc.", "no.", "fig.")
+        val len = text.length
+        var start = 0
+        var i = 0
+        while (i < len) {
+            val ch = text[i]
+            if (ch == '.' || ch == '!' || ch == '?') {
+                // Skip ellipsis ("..." or "..") as a mid-sentence pause unless followed by quote + new sentence
+                if (ch == '.' && i + 1 < len && text[i + 1] == '.') {
+                    var endDots = i
+                    while (endDots < len && text[endDots] == '.') endDots++
+                    i = endDots
+                    continue
+                }
+                // Check abbreviation before period
+                if (ch == '.') {
+                    val wordStart = text.lastIndexOf(' ', i - 1).let { if (it < 0) 0 else it + 1 }
+                    val word = text.substring(wordStart, i + 1).lowercase()
+                    if (word in abbrevs) {
+                        i++
+                        continue
+                    }
+                }
+                // Include trailing closing quotes/brackets with the sentence
+                var end = i + 1
+                while (end < len && text[end] in setOf('"', '”', '\'', '’', ')', ']')) {
+                    end++
+                }
+                if (end < len && text[end] == ' ') {
+                    var nextNonSpace = end
+                    while (nextNonSpace < len && text[nextNonSpace] == ' ') nextNonSpace++
+                    val nextChar = if (nextNonSpace < len) text[nextNonSpace] else '\u0000'
+                    // Split when followed by uppercase letter or opening quote
+                    if (nextChar.isUpperCase() || nextChar in setOf('"', '“', '\'', '‘', '(')) {
+                        val part = text.substring(start, end).trim()
+                        if (part.isNotEmpty()) out.add(part)
+                        start = nextNonSpace
+                        i = nextNonSpace
+                        continue
+                    }
+                }
+                i = end
+                continue
+            }
+            i++
+        }
+        val tail = text.substring(start).trim()
+        if (tail.isNotEmpty()) out.add(tail)
+        return out
+    }
+
+    /**
+     * Flattens ALL ML Kit detected lines across the page, merges split same-row fragments,
+     * and groups them into true paragraphs using adaptive vertical line-spacing so paragraphs
+     * aren't arbitrarily broken into alternating bold/normal chunks or lost mid-sentence.
+     */
+    private fun buildParagraphsFromAllLines(
+        visionText: Text,
         bmpW: Int,
         bmpH: Int
     ): List<ParagraphUnit> {
-        val lines = block.lines
-            .mapNotNull { line ->
-                val box = line.boundingBox ?: return@mapNotNull null
+        data class LineRec(val text: String, val box: Rect, val h: Float)
+
+        val rawLines = mutableListOf<LineRec>()
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
                 val txt = line.text.trim()
-                if (txt.isEmpty() || box.width() <= 2 || box.height() <= 2) return@mapNotNull null
-                Triple(txt, Rect(box), box.height().toFloat())
+                if (txt.isEmpty() || box.width() <= 2 || box.height() <= 2) continue
+                rawLines.add(LineRec(txt, Rect(box), box.height().toFloat()))
             }
-            .sortedBy { it.second.top }
+        }
+        if (rawLines.isEmpty()) return emptyList()
 
-        if (lines.isEmpty()) return emptyList()
+        // 1) Sort roughly top-to-bottom, left-to-right on same baseline
+        rawLines.sortWith { a, b ->
+            val overlap = min(a.box.bottom, b.box.bottom) - max(a.box.top, b.box.top)
+            val minH = min(a.h, b.h).coerceAtLeast(1f)
+            if (overlap > minH * 0.45f) {
+                a.box.left.compareTo(b.box.left)
+            } else {
+                a.box.top.compareTo(b.box.top)
+            }
+        }
 
-        val sortedHeights = lines.map { it.third }.sorted()
-        val medianH = sortedHeights[sortedHeights.size / 2].coerceAtLeast(10f)
-        val paraGapThreshold = medianH * 0.50f
+        // 2) Merge adjacent horizontal fragments sitting on the exact same row
+        val mergedLines = mutableListOf<LineRec>()
+        for (next in rawLines) {
+            val prevIdx = mergedLines.indexOfLast { prev ->
+                val overlap = min(prev.box.bottom, next.box.bottom) - max(prev.box.top, next.box.top)
+                val minH = min(prev.h, next.h).coerceAtLeast(1f)
+                val maxH = max(prev.h, next.h).coerceAtLeast(1f)
+                val gap = next.box.left - prev.box.right
+                overlap > minH * 0.48f &&
+                    gap >= -(maxH * 0.40f).toInt() &&
+                    gap <= (maxH * 1.15f).toInt()
+            }
+            if (prevIdx >= 0) {
+                val prev = mergedLines[prevIdx]
+                val refH = max(prev.h, next.h)
+                val gap = next.box.left - prev.box.right
+                val needsSpace = gap > refH * 0.14f && !prev.text.endsWith("-")
+                val joined = if (needsSpace) "${prev.text} ${next.text}" else "${prev.text}${next.text}"
+                val u = Rect(prev.box).apply { union(next.box) }
+                mergedLines[prevIdx] = LineRec(joined, u, max(prev.h, next.h))
+            } else {
+                mergedLines.add(next)
+            }
+        }
 
-        val groups = mutableListOf<MutableList<Triple<String, Rect, Float>>>()
-        var current = mutableListOf(lines.first())
+        if (mergedLines.isEmpty()) return emptyList()
+
+        // 3) Sort merged lines cleanly in reading order
+        mergedLines.sortWith { a, b ->
+            val dy = a.box.top - b.box.top
+            if (abs(dy) > (min(a.h, b.h) * 0.45f).toInt()) dy else a.box.left - b.box.left
+        }
+
+        // 4) Compute page-wide median line height and adaptive intra-paragraph vertical gap
+        val allHeights = mergedLines.map { it.h }.sorted()
+        val pageMedianH = allHeights[allHeights.size / 2].coerceAtLeast(10f)
+
+        val smallGaps = mutableListOf<Int>()
+        for (i in 1 until mergedLines.size) {
+            val prev = mergedLines[i - 1]
+            val next = mergedLines[i]
+            val gap = next.box.top - prev.box.bottom
+            if (gap >= -pageMedianH.toInt() / 2 && gap <= pageMedianH.toInt()) {
+                smallGaps.add(gap)
+            }
+        }
+        val paraGapThreshold = if (smallGaps.size >= 3) {
+            smallGaps.sort()
+            // Use the lower-quartile typical line gap so paragraph blank lines stand out clearly!
+            val typicalGap = smallGaps[(smallGaps.size * 0.25f).toInt()].toFloat()
+            val adaptive = max(typicalGap + pageMedianH * 0.30f, typicalGap * 1.48f)
+            adaptive.coerceIn(pageMedianH * 0.36f, pageMedianH * 0.85f)
+        } else {
+            pageMedianH * 0.56f
+        }
+
+        // 5) Group lines into true paragraphs
+        val groups = mutableListOf<MutableList<LineRec>>()
+        var current = mutableListOf(mergedLines.first())
         groups.add(current)
 
-        for (idx in 1 until lines.size) {
-            val prev = current.last().second
-            val next = lines[idx].second
-            val vGap = next.top - prev.bottom
-            val heightRatio = max(current.last().third, lines[idx].third) /
-                min(current.last().third, lines[idx].third).coerceAtLeast(1f)
-            if (vGap > paraGapThreshold || heightRatio > 1.38f) {
-                current = mutableListOf(lines[idx])
+        for (i in 1 until mergedLines.size) {
+            val prevLine = current.last()
+            val nextLine = mergedLines[i]
+            val vGap = nextLine.box.top - prevLine.box.bottom
+            val heightRatio = max(prevLine.h, nextLine.h) / min(prevLine.h, nextLine.h).coerceAtLeast(1f)
+            val prevRightEdge = prevLine.box.right
+            val nextLeftEdge = nextLine.box.left
+            val sameColumn = max(prevLine.box.left, nextLine.box.left) < min(prevRightEdge, nextLine.box.right) ||
+                abs(prevLine.box.left - nextLeftEdge) < bmpW * 0.14f
+
+            // Also split when a line clearly starts a new dialogue quote after a finished quote
+            val prevEndsQuote = prevLine.text.endsWith("\"") || prevLine.text.endsWith("”")
+            val nextStartsQuote = nextLine.text.startsWith("\"") || nextLine.text.startsWith("“")
+            val dialogueBreak = prevEndsQuote && nextStartsQuote && vGap > paraGapThreshold * 0.65f
+
+            if (vGap > paraGapThreshold || heightRatio > 1.38f || !sameColumn || dialogueBreak) {
+                current = mutableListOf(nextLine)
                 groups.add(current)
             } else {
-                current.add(lines[idx])
+                current.add(nextLine)
             }
         }
 
         return groups.map { group ->
-            val union = Rect(group.first().second)
-            group.forEach { union.union(it.second) }
+            val union = Rect(group.first().box)
+            group.forEach { union.union(it.box) }
             union.left = union.left.coerceIn(0, bmpW - 1)
             union.top = union.top.coerceIn(0, bmpH - 1)
             union.right = union.right.coerceIn(union.left + 1, bmpW)
             union.bottom = union.bottom.coerceIn(union.top + 1, bmpH)
 
-            val gHeights = group.map { it.third }.sorted()
+            val gHeights = group.map { it.h }.sorted()
             val gMedianH = gHeights[gHeights.size / 2].coerceAtLeast(10f)
-            val joined = group.joinToString(" ") { it.first }
+            val joined = group.joinToString(" ") { it.text }
             ParagraphUnit(
                 text = joined,
                 bounds = union,
-                lineBoxes = group.map { it.second },
+                lineBoxes = group.map { it.box },
                 medianLineHeight = gMedianH
             )
         }
@@ -644,6 +846,8 @@ class HindiPdfTranslator(private val context: Context) {
     private fun cleanEnglishForTranslation(raw: String): String {
         return raw
             .replace(Regex("([A-Za-z])-\\s+([A-Za-z])"), "$1$2")
+            .replace(Regex("[\\u2018\\u2019\\u02BC]"), "'")
+            .replace(Regex("[\\u201C\\u201D]"), "\"")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
@@ -740,7 +944,7 @@ class HindiPdfTranslator(private val context: Context) {
         }
 
         val inkDensity = if (totalSamples > 0) inkHits.toFloat() / totalSamples.toFloat() else 0f
-        val isBold = inkDensity >= 0.255f
+        val isBold = inkDensity >= 0.31f
 
         return Triple(bgColor, fgColor, isBold)
     }

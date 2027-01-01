@@ -82,6 +82,7 @@ import com.example.data.model.ReadingType
 import com.example.data.pdf.PageFlipSoundPlayer
 import com.example.data.pdf.PdfPageEngine
 import com.example.ui.components.ReaderFilterOverlay
+import com.example.ui.screens.MonochromeTranslateIcon
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
@@ -136,6 +137,8 @@ fun PdfReaderScreen(
     var showScrubber by remember { mutableStateOf(false) }
     var isZoomMode by remember { mutableStateOf(false) }
     var isTextSelectMode by remember { mutableStateOf(false) }
+    var isTranslateSelectMode by remember { mutableStateOf(false) }
+    var quickTranslateSourceText by remember { mutableStateOf<String?>(null) }
     var zoomScale by remember { mutableStateOf(1.0f) } // Stays 1.0x until user pinches with 2 fingers!
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var flipSeq by remember { mutableLongStateOf(0L) }
@@ -201,6 +204,7 @@ fun PdfReaderScreen(
             isLandscape = true
             isZoomMode = false
             isTextSelectMode = false
+            isTranslateSelectMode = false
             zoomScale = 1.0f
             panOffset = Offset.Zero
             onLandscapeToggle(true)
@@ -214,6 +218,7 @@ fun PdfReaderScreen(
             isLandscape = false
             isZoomMode = false
             isTextSelectMode = false
+            isTranslateSelectMode = false
             zoomScale = 1.0f
             panOffset = Offset.Zero
             onLandscapeToggle(false)
@@ -255,8 +260,10 @@ fun PdfReaderScreen(
 
     BackHandler {
         when {
+            quickTranslateSourceText != null -> quickTranslateSourceText = null
             showThumbnails -> showThumbnails = false
             showScrubber -> showScrubber = false
+            isTranslateSelectMode -> isTranslateSelectMode = false
             isTextSelectMode -> isTextSelectMode = false
             isZoomMode -> {
                 isZoomMode = false
@@ -418,12 +425,6 @@ fun PdfReaderScreen(
                         }
                     }
 
-                    ReaderFilterOverlay(
-                        dimLightLevel = settings.dimLightLevel,
-                        eyeCareLevel = settings.eyeCareLevel,
-                        modifier = Modifier.matchParentSize()
-                    )
-
                     if (isBookmarkVisibleHere) {
                         DraggableBookmarkOverlay(
                             normX = bookmarkX,
@@ -437,7 +438,7 @@ fun PdfReaderScreen(
                         )
                     }
 
-                    if (isTextSelectMode) {
+                    if (isTextSelectMode || isTranslateSelectMode) {
                         val verticalBmp by produceState<Bitmap?>(initialValue = null, book.fileName, bottomMostVisiblePage) {
                             value = pdfPageEngine.renderPage(book.fileName, bottomMostVisiblePage, targetWidth = 1080)
                         }
@@ -449,7 +450,15 @@ fun PdfReaderScreen(
                             rightBitmap = null,
                             isSpread = false,
                             pdfPageEngine = pdfPageEngine,
-                            onClose = { isTextSelectMode = false }
+                            mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                            onDoneForTranslate = { selected ->
+                                isTranslateSelectMode = false
+                                quickTranslateSourceText = selected
+                            },
+                            onClose = {
+                                isTextSelectMode = false
+                                isTranslateSelectMode = false
+                            }
                         )
                     }
 
@@ -500,6 +509,7 @@ fun PdfReaderScreen(
                         testTag = "reader_scrubber_button",
                         onClick = {
                             isTextSelectMode = false
+                            isTranslateSelectMode = false
                             showScrubber = !showScrubber
                         }
                     )
@@ -510,7 +520,23 @@ fun PdfReaderScreen(
                         testTag = "reader_select_text_button",
                         onClick = {
                             isTextSelectMode = !isTextSelectMode
-                            if (isTextSelectMode) showScrubber = false
+                            if (isTextSelectMode) {
+                                isTranslateSelectMode = false
+                                showScrubber = false
+                            }
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = MonochromeTranslateIcon,
+                        label = "Translate Text",
+                        active = isTranslateSelectMode,
+                        testTag = "reader_translate_select_button",
+                        onClick = {
+                            isTranslateSelectMode = !isTranslateSelectMode
+                            if (isTranslateSelectMode) {
+                                isTextSelectMode = false
+                                showScrubber = false
+                            }
                         }
                     )
                     ToolbarIconButton(
@@ -591,12 +617,6 @@ fun PdfReaderScreen(
                         )
                     }
 
-                    ReaderFilterOverlay(
-                        dimLightLevel = settings.dimLightLevel,
-                        eyeCareLevel = settings.eyeCareLevel,
-                        modifier = Modifier.matchParentSize()
-                    )
-
                     if (isBookmarkVisibleHere) {
                         DraggableBookmarkOverlay(
                             normX = bookmarkX,
@@ -610,7 +630,7 @@ fun PdfReaderScreen(
                         )
                     }
 
-                    if (isTextSelectMode) {
+                    if (isTextSelectMode || isTranslateSelectMode) {
                         TextSelectionOverlay(
                             fileName = book.fileName,
                             leftPage = currentPage,
@@ -619,7 +639,15 @@ fun PdfReaderScreen(
                             rightBitmap = null,
                             isSpread = false,
                             pdfPageEngine = pdfPageEngine,
-                            onClose = { isTextSelectMode = false }
+                            mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                            onDoneForTranslate = { selected ->
+                                isTranslateSelectMode = false
+                                quickTranslateSourceText = selected
+                            },
+                            onClose = {
+                                isTextSelectMode = false
+                                isTranslateSelectMode = false
+                            }
                         )
                     }
 
@@ -653,7 +681,7 @@ fun PdfReaderScreen(
                     }
                 }
 
-                // Portrait bottom toolbar (exact natural order + Pencil select text!)
+                // Portrait bottom toolbar (with dedicated Translate button right beside Pencil!)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -667,6 +695,7 @@ fun PdfReaderScreen(
                         label = "Pages",
                         active = showThumbnails,
                         testTag = "reader_thumbnails_button",
+                        modifier = Modifier.weight(1f),
                         onClick = { showThumbnails = true }
                     )
                     ToolbarIconButton(
@@ -674,8 +703,10 @@ fun PdfReaderScreen(
                         label = "Scrubber",
                         active = showScrubber,
                         testTag = "reader_scrubber_button",
+                        modifier = Modifier.weight(1f),
                         onClick = {
                             isTextSelectMode = false
+                            isTranslateSelectMode = false
                             showScrubber = !showScrubber
                         }
                     )
@@ -684,6 +715,7 @@ fun PdfReaderScreen(
                         label = if (isZoomMode) "Zoom Out" else "Zoom In",
                         active = isZoomMode,
                         testTag = "reader_zoom_button",
+                        modifier = Modifier.weight(1f),
                         onClick = {
                             if (isZoomMode) {
                                 isZoomMode = false
@@ -692,6 +724,7 @@ fun PdfReaderScreen(
                             } else {
                                 isZoomMode = true
                                 isTextSelectMode = false
+                                isTranslateSelectMode = false
                                 zoomScale = 1.0f // Do NOT auto-zoom; user zooms freely with 2 fingers!
                                 panOffset = Offset.Zero
                                 showScrubber = false
@@ -703,9 +736,28 @@ fun PdfReaderScreen(
                         label = "Select Text",
                         active = isTextSelectMode,
                         testTag = "reader_select_text_button",
+                        modifier = Modifier.weight(1f),
                         onClick = {
                             isTextSelectMode = !isTextSelectMode
                             if (isTextSelectMode) {
+                                isTranslateSelectMode = false
+                                isZoomMode = false
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                                showScrubber = false
+                            }
+                        }
+                    )
+                    ToolbarIconButton(
+                        icon = MonochromeTranslateIcon,
+                        label = "Translate Text",
+                        active = isTranslateSelectMode,
+                        testTag = "reader_translate_select_button",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            isTranslateSelectMode = !isTranslateSelectMode
+                            if (isTranslateSelectMode) {
+                                isTextSelectMode = false
                                 isZoomMode = false
                                 zoomScale = 1f
                                 panOffset = Offset.Zero
@@ -719,6 +771,7 @@ fun PdfReaderScreen(
                         label = if (settings.isSoundEnabled) "Sound On" else "Sound Off",
                         active = settings.isSoundEnabled,
                         testTag = "reader_sound_button",
+                        modifier = Modifier.weight(1f),
                         onClick = { onSoundToggle(!settings.isSoundEnabled) }
                     )
                     ToolbarIconButton(
@@ -726,6 +779,7 @@ fun PdfReaderScreen(
                         label = "Bookmark",
                         active = isBookmarkVisibleHere,
                         testTag = "reader_bookmark_button",
+                        modifier = Modifier.weight(1f),
                         onClick = ::placeOrReplaceBookmarkOnCurrentPage
                     )
                     ToolbarIconButton(
@@ -733,6 +787,7 @@ fun PdfReaderScreen(
                         label = "Landscape Book",
                         active = false,
                         testTag = "reader_landscape_button",
+                        modifier = Modifier.weight(1f),
                         onClick = ::toggleLandscapeMode
                     )
                 }
@@ -791,12 +846,6 @@ fun PdfReaderScreen(
                             )
                         }
 
-                        ReaderFilterOverlay(
-                            dimLightLevel = settings.dimLightLevel,
-                            eyeCareLevel = settings.eyeCareLevel,
-                            modifier = Modifier.matchParentSize()
-                        )
-
                         if (isBookmarkVisibleHere) {
                             DraggableBookmarkOverlay(
                                 normX = bookmarkX,
@@ -810,7 +859,7 @@ fun PdfReaderScreen(
                             )
                         }
 
-                        if (isTextSelectMode) {
+                        if (isTextSelectMode || isTranslateSelectMode) {
                             TextSelectionOverlay(
                                 fileName = book.fileName,
                                 leftPage = currentSpread.first,
@@ -819,7 +868,15 @@ fun PdfReaderScreen(
                                 rightBitmap = curRightBmp,
                                 isSpread = true,
                                 pdfPageEngine = pdfPageEngine,
-                                onClose = { isTextSelectMode = false }
+                                mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                                onDoneForTranslate = { selected ->
+                                    isTranslateSelectMode = false
+                                    quickTranslateSourceText = selected
+                                },
+                                onClose = {
+                                    isTextSelectMode = false
+                                    isTranslateSelectMode = false
+                                }
                             )
                         }
 
@@ -869,6 +926,7 @@ fun PdfReaderScreen(
                             label = "Portrait Mode",
                             active = true,
                             testTag = "reader_portrait_button",
+                            modifier = Modifier.weight(1f),
                             onClick = ::toggleLandscapeMode
                         )
                         ToolbarIconButton(
@@ -876,6 +934,7 @@ fun PdfReaderScreen(
                             label = "Bookmark",
                             active = isBookmarkVisibleHere,
                             testTag = "reader_bookmark_button",
+                            modifier = Modifier.weight(1f),
                             onClick = ::placeOrReplaceBookmarkOnCurrentPage
                         )
                         ToolbarIconButton(
@@ -884,16 +943,36 @@ fun PdfReaderScreen(
                             label = if (settings.isSoundEnabled) "Sound On" else "Sound Off",
                             active = settings.isSoundEnabled,
                             testTag = "reader_sound_button",
+                            modifier = Modifier.weight(1f),
                             onClick = { onSoundToggle(!settings.isSoundEnabled) }
+                        )
+                        ToolbarIconButton(
+                            icon = MonochromeTranslateIcon,
+                            label = "Translate Text",
+                            active = isTranslateSelectMode,
+                            testTag = "reader_translate_select_button",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                isTranslateSelectMode = !isTranslateSelectMode
+                                if (isTranslateSelectMode) {
+                                    isTextSelectMode = false
+                                    isZoomMode = false
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                    showScrubber = false
+                                }
+                            }
                         )
                         ToolbarIconButton(
                             icon = Icons.Rounded.Edit,
                             label = "Select Text",
                             active = isTextSelectMode,
                             testTag = "reader_select_text_button",
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 isTextSelectMode = !isTextSelectMode
                                 if (isTextSelectMode) {
+                                    isTranslateSelectMode = false
                                     isZoomMode = false
                                     zoomScale = 1f
                                     panOffset = Offset.Zero
@@ -906,6 +985,7 @@ fun PdfReaderScreen(
                             label = if (isZoomMode) "Zoom Out" else "Zoom In",
                             active = isZoomMode,
                             testTag = "reader_zoom_button",
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 if (isZoomMode) {
                                     isZoomMode = false
@@ -914,6 +994,7 @@ fun PdfReaderScreen(
                                 } else {
                                     isZoomMode = true
                                     isTextSelectMode = false
+                                    isTranslateSelectMode = false
                                     zoomScale = 1.0f // Pure 2-finger pinch zoom!
                                     panOffset = Offset.Zero
                                     showScrubber = false
@@ -925,8 +1006,10 @@ fun PdfReaderScreen(
                             label = "Scrubber",
                             active = showScrubber,
                             testTag = "reader_scrubber_button",
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 isTextSelectMode = false
+                                isTranslateSelectMode = false
                                 showScrubber = !showScrubber
                             }
                         )
@@ -935,6 +1018,7 @@ fun PdfReaderScreen(
                             label = "Pages",
                             active = showThumbnails,
                             testTag = "reader_thumbnails_button",
+                            modifier = Modifier.weight(1f),
                             onClick = { showThumbnails = true }
                         )
                     }
@@ -976,6 +1060,14 @@ fun PdfReaderScreen(
             }
         }
 
+        // Full-screen Eye Care (Reading Mode) & Dim Light overlay so zoomed/panned pages
+        // keep the exact same tint everywhere on screen, including top and bottom edges.
+        ReaderFilterOverlay(
+            dimLightLevel = settings.dimLightLevel,
+            eyeCareLevel = settings.eyeCareLevel,
+            modifier = Modifier.fillMaxSize()
+        )
+
         if (showThumbnails) {
             ThumbnailsOverlay(
                 fileName = book.fileName,
@@ -991,6 +1083,14 @@ fun PdfReaderScreen(
                     if (settings.isSoundEnabled) soundPlayer.playFlip(forward = true)
                 },
                 onClose = { showThumbnails = false }
+            )
+        }
+
+        val pendingTranslateText = quickTranslateSourceText
+        if (pendingTranslateText != null) {
+            QuickTranslatePage(
+                initialText = pendingTranslateText,
+                onBack = { quickTranslateSourceText = null }
             )
         }
     }
@@ -1054,11 +1154,12 @@ private fun ToolbarIconButton(
     label: String,
     active: Boolean,
     testTag: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     IconButton(
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(if (active) Color(0xFF2563EB).copy(alpha = 0.3f) else Color.Transparent)
             .testTag(testTag)
