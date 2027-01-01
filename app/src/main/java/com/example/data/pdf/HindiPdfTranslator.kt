@@ -130,6 +130,71 @@ class HindiPdfTranslator(private val context: Context) {
         }
 
     /**
+     * Reusable on-device EN -> HI snippet translator for in-place reader selection translation.
+     * Uses the exact same ML Kit model, [HindiGlossaryAndStyle] name/rank/monster protection,
+     * and conversational Hindi smoothing as full-PDF translation.
+     */
+    suspend fun translateTexts(sources: List<String>): Result<List<String>> = withContext(Dispatchers.IO) {
+        if (sources.isEmpty()) return@withContext Result.success(emptyList())
+        try {
+            ensureModelReady()
+            val results = sources.map { raw ->
+                val cleaned = cleanEnglishForTranslation(raw)
+                if (cleaned.isBlank()) {
+                    ""
+                } else {
+                    val (masked, tokenMap) = HindiGlossaryAndStyle.maskProtectedTerms(cleaned)
+                    val rawResult = translateParagraph(masked).trim()
+                    if (rawResult.isBlank()) {
+                        cleaned
+                    } else {
+                        HindiGlossaryAndStyle.restoreAndNaturalize(rawResult, tokenMap)
+                    }
+                }
+            }
+            Result.success(results)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e(TAG, "Snippet translation failed", e)
+            val msg = if (!isHindiModelDownloaded()) {
+                "Connect to internet once to download Hindi pack (~30 MB)."
+            } else {
+                e.localizedMessage ?: "Translation failed. Please try again."
+            }
+            Result.failure(Exception(msg))
+        }
+    }
+
+    /**
+     * Samples background color, ink foreground color, and approximate boldness from [bitmap]
+     * for a group of normalized line rectangles (0f..1f).
+     */
+    fun sampleStyleForNormLines(
+        bitmap: Bitmap?,
+        lineNormRects: List<RectF>
+    ): Triple<Int, Int, Boolean> {
+        if (bitmap == null || bitmap.isRecycled || bitmap.width <= 4 || bitmap.height <= 4 || lineNormRects.isEmpty()) {
+            return Triple(Color.rgb(245, 240, 230), Color.rgb(22, 22, 26), false)
+        }
+        val w = bitmap.width
+        val h = bitmap.height
+        val lineBoxes = lineNormRects.map { r ->
+            val l = (r.left * w).toInt().coerceIn(0, w - 2)
+            val t = (r.top * h).toInt().coerceIn(0, h - 2)
+            val ri = (r.right * w).toInt().coerceIn(l + 1, w - 1)
+            val b = (r.bottom * h).toInt().coerceIn(t + 1, h - 1)
+            Rect(l, t, ri, b)
+        }
+        val union = Rect(lineBoxes.first())
+        lineBoxes.forEach { union.union(it) }
+        val heights = lineBoxes.map { it.height().toFloat() }.sorted()
+        val medianH = heights[heights.size / 2].coerceAtLeast(8f)
+        val unit = ParagraphUnit(text = "", bounds = union, lineBoxes = lineBoxes, medianLineHeight = medianH)
+        return sampleParagraphStyle(bitmap, unit)
+    }
+
+    /**
      * Translates [sourceTitle]/[sourceFileName] with per-page checkpointing inside [jobDir].
      * Already-saved pages are skipped automatically on resume after app close or phone restart.
      */

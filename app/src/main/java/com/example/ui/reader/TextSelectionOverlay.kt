@@ -4,6 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,11 +17,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,27 +51,36 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.pdf.HindiPdfTranslator
 import com.example.data.pdf.PageTextExtractor
 import com.example.data.pdf.PdfPageEngine
 import com.example.data.pdf.SelectableTextBlock
+import com.example.ui.screens.MonochromeTranslateIcon
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Interactive Pencil-mode text selector & copy overlay for single pages or open-book spreads.
+ * Interactive Pencil-mode text selector, copy, and in-place Hindi translator overlay
+ * for single pages or open-book spreads.
  *
- * - Extracts clickable text lines (with bounding boxes) once per page via [PageTextExtractor].
- * - Single-tap any line to select it immediately; tap another line anywhere on the page to expand
- *   the selection range between them; OR drag across lines to sweep-select seamlessly!
- * - Floating toolbar offers Copy, Select All, Clear, and Close actions.
+ * - Single-tap any line to select it immediately; tap another line to expand selection;
+ *   or drag across lines to sweep-select.
+ * - Floating toolbar offers Copy, Translate (Google Translate style in-place Hindi), and Clear.
+ * - Tapping Clear keeps Pencil mode ON, removes the blue selection & selection toolbar,
+ *   and preserves any translated Hindi text drawn right over the original English lines.
+ * - Turning Pencil mode OFF exits this overlay so the original English text reappears.
  */
 @Composable
 fun TextSelectionOverlay(
@@ -80,6 +95,8 @@ fun TextSelectionOverlay(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val translator = remember(context) { HindiPdfTranslator(context.applicationContext) }
 
     data class PositionedBlock(
         val globalIndex: Int,
@@ -91,9 +108,29 @@ fun TextSelectionOverlay(
         val rightNorm: Float
     )
 
+    data class TranslatedPatch(
+        val blockIndices: Set<Int>,
+        val side: Int,
+        val boundsLeftNorm: Float,
+        val boundsTopNorm: Float,
+        val boundsRightNorm: Float,
+        val boundsBottomNorm: Float,
+        val lineNormRects: List<RectF>,
+        val medianLineHeightNorm: Float,
+        val hindiText: String,
+        val bgColorInt: Int,
+        val fgColorInt: Int,
+        val isBold: Boolean
+    )
+
     var isLoading by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf(true) }
+    var isTranslating by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf(false) }
     var errorMsg by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<String?>(null) }
+    var translateErrorMsg by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<String?>(null) }
     var blocks by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<List<PositionedBlock>>(emptyList()) }
+    var translatedPatches by remember(fileName, leftPage, rightPage, isSpread) {
+        mutableStateOf<List<TranslatedPatch>>(emptyList())
+    }
 
     var rangeStart by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<Int?>(null) }
     var rangeEnd by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<Int?>(null) }
@@ -103,6 +140,13 @@ fun TextSelectionOverlay(
         if (copiedBanner) {
             delay(1800L)
             copiedBanner = false
+        }
+    }
+
+    LaunchedEffect(translateErrorMsg) {
+        if (translateErrorMsg != null) {
+            delay(3600L)
+            translateErrorMsg = null
         }
     }
 
@@ -153,9 +197,14 @@ fun TextSelectionOverlay(
         min(rangeStart!!, rangeEnd!!)..max(rangeStart!!, rangeEnd!!)
     } else null
 
-    val selectedText = remember(blocks, selectedRange) {
-        if (selectedRange == null) ""
-        else blocks.filter { it.globalIndex in selectedRange }.joinToString("\n") { it.text }
+    val selectedBlocks = remember(blocks, selectedRange) {
+        if (selectedRange == null) emptyList()
+        else blocks.filter { it.globalIndex in selectedRange }
+    }
+
+    val selectedText = remember(selectedBlocks) {
+        if (selectedBlocks.isEmpty()) ""
+        else selectedBlocks.joinToString("\n") { it.text }
     }
 
     fun copySelected() {
@@ -165,27 +214,101 @@ fun TextSelectionOverlay(
         copiedBanner = true
     }
 
+    fun translateSelectedInPlace() {
+        if (selectedBlocks.isEmpty() || isTranslating) return
+        val toTranslate = selectedBlocks.toList()
+        isTranslating = true
+        translateErrorMsg = null
+
+        scope.launch {
+            // Group contiguous selected lines on the same page side by paragraph vertical gap
+            val groups = mutableListOf<List<PositionedBlock>>()
+            val bySide = toTranslate.groupBy { it.side }
+            for ((_, sideLines) in bySide) {
+                val sorted = sideLines.sortedWith(compareBy({ it.topNorm }, { it.leftNorm }))
+                val heights = sorted.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
+                val medianH = heights[heights.size / 2]
+                val paraGapThreshold = medianH * 0.52f
+
+                var current = mutableListOf(sorted.first())
+                for (i in 1 until sorted.size) {
+                    val prev = current.last()
+                    val next = sorted[i]
+                    val vGap = next.topNorm - prev.bottomNorm
+                    if (vGap > paraGapThreshold) {
+                        groups.add(current)
+                        current = mutableListOf(next)
+                    } else {
+                        current.add(next)
+                    }
+                }
+                groups.add(current)
+            }
+
+            val englishTexts = groups.map { grp -> grp.joinToString(" ") { it.text } }
+            val result = translator.translateTexts(englishTexts)
+
+            result.onSuccess { hindiList ->
+                val newPatches = withContext(Dispatchers.Default) {
+                    groups.mapIndexedNotNull { idx, grp ->
+                        val hi = hindiList.getOrNull(idx)?.trim().orEmpty()
+                        if (hi.isEmpty()) return@mapIndexedNotNull null
+                        val side = grp.first().side
+                        val bmp = if (isSpread) {
+                            if (side == 0) leftBitmap else rightBitmap
+                        } else {
+                            leftBitmap ?: rightBitmap
+                        }
+                        val lineRects = grp.map { RectF(it.leftNorm, it.topNorm, it.rightNorm, it.bottomNorm) }
+                        val (bgInt, fgInt, isBold) = translator.sampleStyleForNormLines(bmp, lineRects)
+                        val gHeights = grp.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
+                        val gMedianH = gHeights[gHeights.size / 2]
+
+                        TranslatedPatch(
+                            blockIndices = grp.map { it.globalIndex }.toSet(),
+                            side = side,
+                            boundsLeftNorm = grp.minOf { it.leftNorm },
+                            boundsTopNorm = grp.minOf { it.topNorm },
+                            boundsRightNorm = grp.maxOf { it.rightNorm },
+                            boundsBottomNorm = grp.maxOf { it.bottomNorm },
+                            lineNormRects = lineRects,
+                            medianLineHeightNorm = gMedianH,
+                            hindiText = hi,
+                            bgColorInt = bgInt,
+                            fgColorInt = fgInt,
+                            isBold = isBold
+                        )
+                    }
+                }
+
+                val replacedIndices = newPatches.flatMap { it.blockIndices }.toSet()
+                translatedPatches = translatedPatches.filter { existing ->
+                    existing.blockIndices.none { it in replacedIndices }
+                } + newPatches
+            }.onFailure { err ->
+                translateErrorMsg = err.message ?: "Translation failed."
+            }
+
+            isTranslating = false
+        }
+    }
+
+    // When user taps Clear while translated Hindi is present, hide selection boxes & floating buttons
+    // so only the clean translated Hindi text shows (while keeping Pencil mode ON!).
+    val isCleanTranslatedView = selectedRange == null && translatedPatches.isNotEmpty() && !isTranslating
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.08f))
+            .background(if (isCleanTranslatedView) Color.Transparent else Color.Black.copy(alpha = 0.08f))
     ) {
         val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
-        val blockRects: List<Pair<PositionedBlock, Rect>> = remember(
-            blocks, leftBitmap, rightBitmap, isSpread, canvasW, canvasH
-        ) {
+        val (leftPageRect, rightPageRect) = remember(leftBitmap, rightBitmap, isSpread, canvasW, canvasH) {
             if (!isSpread) {
-                val pageRect = computePageFitRect(leftBitmap ?: rightBitmap, canvasW, canvasH)
-                blocks.map { b ->
-                    b to Rect(
-                        left = pageRect.left + b.leftNorm * pageRect.width,
-                        top = pageRect.top + b.topNorm * pageRect.height,
-                        right = pageRect.left + b.rightNorm * pageRect.width,
-                        bottom = pageRect.top + b.bottomNorm * pageRect.height
-                    )
-                }
+                val single = computePageFitRect(leftBitmap ?: rightBitmap, canvasW, canvasH)
+                single to single
             } else {
                 val refBmp = rightBitmap ?: leftBitmap
                 val pageAspect = if (refBmp != null && refBmp.height > 0) {
@@ -197,30 +320,33 @@ fun TextSelectionOverlay(
                 val bookLeft = (canvasW - fittedW * 2f) / 2f
                 val bookTop = (canvasH - fittedH) / 2f
                 val spineX = bookLeft + fittedW
-                val leftRect = Rect(bookLeft, bookTop, spineX, bookTop + fittedH)
-                val rightRect = Rect(spineX, bookTop, spineX + fittedW, bookTop + fittedH)
-                blocks.map { b ->
-                    val target = if (b.side == 0) leftRect else rightRect
-                    b to Rect(
-                        left = target.left + b.leftNorm * target.width,
-                        top = target.top + b.topNorm * target.height,
-                        right = target.left + b.rightNorm * target.width,
-                        bottom = target.top + b.bottomNorm * target.height
-                    )
-                }
+                Rect(bookLeft, bookTop, spineX, bookTop + fittedH) to
+                    Rect(spineX, bookTop, spineX + fittedW, bookTop + fittedH)
+            }
+        }
+
+        val blockRects: List<Pair<PositionedBlock, Rect>> = remember(
+            blocks, leftPageRect, rightPageRect, isSpread
+        ) {
+            blocks.map { b ->
+                val target = if (!isSpread || b.side == 0) leftPageRect else rightPageRect
+                b to Rect(
+                    left = target.left + b.leftNorm * target.width,
+                    top = target.top + b.topNorm * target.height,
+                    right = target.left + b.rightNorm * target.width,
+                    bottom = target.top + b.bottomNorm * target.height
+                )
             }
         }
 
         fun findNearestBlock(pt: Offset): Int? {
             if (blockRects.isEmpty()) return null
-            // First check exact hit with forgiving padding
             val direct = blockRects.firstOrNull { (_, r) ->
                 pt.x in (r.left - 14f)..(r.right + 14f) &&
                     pt.y in (r.top - 10f)..(r.bottom + 10f)
             }
             if (direct != null) return direct.first.globalIndex
 
-            // Fallback to closest line center (for easy single-tap & smooth drag selection!)
             return blockRects.minByOrNull { (_, r) ->
                 val dy = abs(pt.y - r.center.y)
                 val dx = abs(pt.x - r.center.x)
@@ -228,6 +354,86 @@ fun TextSelectionOverlay(
             }?.first?.globalIndex
         }
 
+        // Layer 1: In-place translated Hindi text drawn directly over the original English lines.
+        // Remains visible even after tapping Clear (only cleared when Pencil mode is turned OFF).
+        if (translatedPatches.isNotEmpty()) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val nativeCanvas = drawContext.canvas.nativeCanvas
+                val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+                translatedPatches.forEach { patch ->
+                    val target = if (!isSpread || patch.side == 0) leftPageRect else rightPageRect
+                    val medianLineHPx = (patch.medianLineHeightNorm * target.height).coerceAtLeast(10f)
+
+                    // Erase original English lines cleanly using the sampled background color
+                    erasePaint.color = patch.bgColorInt
+                    patch.lineNormRects.forEach { lr ->
+                        val padX = (medianLineHPx * 0.22f).coerceIn(2f, 8f)
+                        val padY = (medianLineHPx * 0.16f).coerceIn(2f, 6f)
+                        val rect = RectF(
+                            (target.left + lr.left * target.width - padX).coerceAtLeast(target.left),
+                            (target.top + lr.top * target.height - padY).coerceAtLeast(target.top),
+                            (target.left + lr.right * target.width + padX).coerceAtMost(target.right),
+                            (target.top + lr.bottom * target.height + padY).coerceAtMost(target.bottom)
+                        )
+                        nativeCanvas.drawRoundRect(rect, 4f, 4f, erasePaint)
+                    }
+
+                    // Draw translated Hindi text starting at the exact original (left, top) coordinate
+                    val startX = (target.left + patch.boundsLeftNorm * target.width)
+                        .coerceIn(target.left, (target.right - 24f).coerceAtLeast(target.left))
+                    val startY = (target.top + patch.boundsTopNorm * target.height)
+                        .coerceIn(target.top, (target.bottom - 14f).coerceAtLeast(target.top))
+
+                    val origWidth = (patch.boundsRightNorm - patch.boundsLeftNorm) * target.width
+                    val allowedWidth = origWidth
+                        .coerceAtLeast(target.width * 0.24f)
+                        .coerceAtMost((target.right - startX - 4f).coerceAtLeast(24f))
+                        .toInt()
+                        .coerceAtLeast(24)
+
+                    val origHeight = ((patch.boundsBottomNorm - patch.boundsTopNorm) * target.height)
+                        .coerceAtLeast(medianLineHPx)
+                    val maxAllowedHeight = (origHeight * 1.12f)
+                        .coerceAtMost((target.bottom - startY - 4f).coerceAtLeast(origHeight))
+
+                    var textSize = (medianLineHPx * 0.86f).coerceIn(12f, 88f)
+                    val minSize = max(textSize * 0.58f, 10f)
+
+                    val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = patch.fgColorInt
+                        typeface = if (patch.isBold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        this.textSize = textSize
+                    }
+
+                    var layout = StaticLayout.Builder
+                        .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(0f, 1.08f)
+                        .setIncludePad(false)
+                        .build()
+
+                    while (layout.height > maxAllowedHeight && textSize > minSize) {
+                        textSize = (textSize * 0.92f).coerceAtLeast(minSize)
+                        textPaint.textSize = textSize
+                        layout = StaticLayout.Builder
+                            .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
+                            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                            .setLineSpacing(0f, 1.08f)
+                            .setIncludePad(false)
+                            .build()
+                        if (textSize == minSize) break
+                    }
+
+                    nativeCanvas.save()
+                    nativeCanvas.translate(startX, startY)
+                    layout.draw(nativeCanvas)
+                    nativeCanvas.restore()
+                }
+            }
+        }
+
+        // Layer 2: Interactive selection hit canvas & highlights
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -241,10 +447,8 @@ fun TextSelectionOverlay(
                                 rangeStart = hit
                                 rangeEnd = hit
                             } else if (s == e && hit != s) {
-                                // Second single tap expands selection smoothly from first to second line!
                                 rangeEnd = hit
                             } else {
-                                // Start fresh at the newly tapped line
                                 rangeStart = hit
                                 rangeEnd = hit
                             }
@@ -274,132 +478,167 @@ fun TextSelectionOverlay(
                     )
                 }
         ) {
-            blockRects.forEach { (block, rect) ->
-                val isSelected = selectedRange != null && block.globalIndex in selectedRange
-                if (isSelected) {
-                    drawRoundRect(
-                        color = Color(0x663B82F6),
-                        topLeft = Offset(rect.left - 3f, rect.top - 2f),
-                        size = Size(rect.width + 6f, rect.height + 4f),
-                        cornerRadius = CornerRadius(6f, 6f)
-                    )
-                    drawRoundRect(
-                        color = Color(0xFF2563EB),
-                        topLeft = Offset(rect.left - 3f, rect.top - 2f),
-                        size = Size(rect.width + 6f, rect.height + 4f),
-                        cornerRadius = CornerRadius(6f, 6f),
-                        style = Stroke(width = 2f)
-                    )
-                } else {
-                    drawRoundRect(
-                        color = Color(0x1860A5FA),
-                        topLeft = Offset(rect.left - 2f, rect.top - 1f),
-                        size = Size(rect.width + 4f, rect.height + 2f),
-                        cornerRadius = CornerRadius(4f, 4f)
-                    )
-                    drawRoundRect(
-                        color = Color(0x553B82F6),
-                        topLeft = Offset(rect.left - 2f, rect.top - 1f),
-                        size = Size(rect.width + 4f, rect.height + 2f),
-                        cornerRadius = CornerRadius(4f, 4f),
-                        style = Stroke(width = 1f)
-                    )
+            if (!isCleanTranslatedView) {
+                blockRects.forEach { (block, rect) ->
+                    val isSelected = selectedRange != null && block.globalIndex in selectedRange
+                    if (isSelected) {
+                        drawRoundRect(
+                            color = Color(0x663B82F6),
+                            topLeft = Offset(rect.left - 3f, rect.top - 2f),
+                            size = Size(rect.width + 6f, rect.height + 4f),
+                            cornerRadius = CornerRadius(6f, 6f)
+                        )
+                        drawRoundRect(
+                            color = Color(0xFF2563EB),
+                            topLeft = Offset(rect.left - 3f, rect.top - 2f),
+                            size = Size(rect.width + 6f, rect.height + 4f),
+                            cornerRadius = CornerRadius(6f, 6f),
+                            style = Stroke(width = 2f)
+                        )
+                    } else {
+                        drawRoundRect(
+                            color = Color(0x1860A5FA),
+                            topLeft = Offset(rect.left - 2f, rect.top - 1f),
+                            size = Size(rect.width + 4f, rect.height + 2f),
+                            cornerRadius = CornerRadius(4f, 4f)
+                        )
+                        drawRoundRect(
+                            color = Color(0x553B82F6),
+                            topLeft = Offset(rect.left - 2f, rect.top - 1f),
+                            size = Size(rect.width + 4f, rect.height + 2f),
+                            cornerRadius = CornerRadius(4f, 4f),
+                            style = Stroke(width = 1f)
+                        )
+                    }
                 }
             }
         }
 
-        // Top compact status & action pill
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = Color(0xEB1A1E28),
-            shadowElevation = 10.dp,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 14.dp, start = 16.dp, end = 16.dp)
-                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
-                .testTag("text_select_status_pill")
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
+        // Top compact status & action pill (hidden in clean translated view after tapping Clear)
+        val showStatusPill = isLoading ||
+            isTranslating ||
+            errorMsg != null ||
+            translateErrorMsg != null ||
+            copiedBanner ||
+            !isCleanTranslatedView
+
+        if (showStatusPill) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xEB1A1E28),
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 14.dp, start = 16.dp, end = 16.dp)
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
+                    .testTag("text_select_status_pill")
             ) {
-                when {
-                    isLoading -> {
-                        CircularProgressIndicator(
-                            color = Color(0xFF93C5FD),
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Detecting text...",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    when {
+                        isLoading -> {
+                            CircularProgressIndicator(
+                                color = Color(0xFF93C5FD),
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Detecting text...",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        isTranslating -> {
+                            CircularProgressIndicator(
+                                color = Color(0xFF93C5FD),
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Translating to Hindi...",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        translateErrorMsg != null -> {
+                            Text(
+                                text = translateErrorMsg ?: "",
+                                color = Color(0xFFFFB4AB),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                        errorMsg != null -> {
+                            Text(
+                                text = errorMsg ?: "",
+                                color = Color(0xFFFFB4AB),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                        blocks.isEmpty() -> {
+                            Text(
+                                text = "No readable text found on this page",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 13.sp
+                            )
+                        }
+                        copiedBanner -> {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = Color(0xFF4ADE80),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Copied!",
+                                color = Color(0xFF4ADE80),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = if (selectedRange == null) {
+                                    "Tap any line • Tap 2nd line or drag"
+                                } else {
+                                    "${selectedRange.count()} line(s) selected"
+                                },
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
-                    errorMsg != null -> {
-                        Text(
-                            text = errorMsg ?: "",
-                            color = Color(0xFFFFB4AB),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                    }
-                    blocks.isEmpty() -> {
-                        Text(
-                            text = "No readable text found on this page",
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 13.sp
-                        )
-                    }
-                    copiedBanner -> {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.testTag("text_select_close_button")
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            tint = Color(0xFF4ADE80),
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Exit text select mode",
+                            tint = Color.White.copy(alpha = 0.85f),
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Copied!",
-                            color = Color(0xFF4ADE80),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
                     }
-                    else -> {
-                        Text(
-                            text = if (selectedRange == null) {
-                                "Tap any line • Tap 2nd line or drag"
-                            } else {
-                                "${selectedRange.count()} line(s) selected"
-                            },
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.testTag("text_select_close_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Exit text select mode",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(18.dp)
-                    )
                 }
             }
         }
 
-        // Bottom floating Copy / All / Clear bar when text blocks are ready
-        if (!isLoading && blocks.isNotEmpty()) {
+        // Bottom floating Copy / Translate / Clear bar (hidden after Clear when Hindi is showing)
+        val showBottomBar = !isLoading && blocks.isNotEmpty() && !isCleanTranslatedView
+        if (showBottomBar) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = Color(0xF01E2430),
@@ -418,6 +657,7 @@ fun TextSelectionOverlay(
                         shape = RoundedCornerShape(18.dp),
                         color = if (selectedText.isNotEmpty()) Color(0xFF2563EB) else Color.White.copy(alpha = 0.1f),
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .clickable(enabled = selectedText.isNotEmpty(), onClick = ::copySelected)
                             .testTag("text_select_copy_button")
@@ -442,31 +682,38 @@ fun TextSelectionOverlay(
                         }
                     }
 
+                    val canTranslate = selectedText.isNotEmpty() && !isTranslating
                     Surface(
                         shape = RoundedCornerShape(18.dp),
-                        color = Color.White.copy(alpha = 0.12f),
+                        color = if (canTranslate) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(18.dp))
-                            .clickable {
-                                rangeStart = 0
-                                rangeEnd = blocks.lastIndex
-                            }
-                            .testTag("text_select_all_button")
+                            .clickable(enabled = canTranslate, onClick = ::translateSelectedInPlace)
+                            .testTag("text_select_translate_button")
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SelectAll,
-                                contentDescription = "Select all text",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            if (isTranslating) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = MonochromeTranslateIcon,
+                                    contentDescription = "Translate selected text to Hindi",
+                                    tint = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "All",
-                                color = Color.White,
+                                text = "Translate",
+                                color = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -478,20 +725,26 @@ fun TextSelectionOverlay(
                             shape = RoundedCornerShape(18.dp),
                             color = Color.Transparent,
                             modifier = Modifier
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(18.dp))
                                 .clickable {
+                                    // Keep Pencil mode ON and preserve translated Hindi patches!
                                     rangeStart = null
                                     rangeEnd = null
                                 }
                                 .testTag("text_select_clear_button")
                         ) {
-                            Text(
-                                text = "Clear",
-                                color = Color(0xFF93C5FD),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Clear",
+                                    color = Color(0xFF93C5FD),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 }

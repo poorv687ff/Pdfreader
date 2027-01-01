@@ -68,6 +68,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -371,6 +373,16 @@ fun PdfReaderScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF14171F))
+            .pointerInput(Unit) {
+                // Prevent taps/drags between toolbar buttons or on margins from leaking through
+                // to the shelf/folder screen underneath and opening another PDF accidentally.
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
     ) {
         if (!isBookMode) {
             // === VERTICAL MODE ===
