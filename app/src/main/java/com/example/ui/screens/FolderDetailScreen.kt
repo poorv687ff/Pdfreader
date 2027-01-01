@@ -4,7 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,35 +59,45 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.data.model.FolderEntity
 import com.example.data.model.PdfBookEntity
 import com.example.ui.components.ConfirmBulkDeleteDialog
+import com.example.ui.components.DraggablePillScrollbar
 import com.example.ui.components.FloatingDragCover
 import com.example.ui.components.ItemActionSheet
 import com.example.ui.components.MultiSelectActionBar
 import com.example.ui.components.PdfCard
 import com.example.ui.components.verticalGridScrollbar
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
  * Folder Detail Screen with:
  * - Folder-scoped Search bar
- * - Top-right Check-in-Circle button to toggle Multi-Select mode (outline + top-left tick circle,
+ * - Top-right Check-in-Circle Multi-Select toggle (outline + top-left tick circle,
  *   slide-up floating action bar: `[ X ]  [ Move to My Shelf ]  [ Delete (N) ]` with confirmation!)
- * - In Reorder mode: PDFs shift slightly left leaving clean room for a Video-1 wide pill scrollbar!
- *   Grabbing `=` lifts the PDF immediately, collapsing neighbors smoothly; holding 1s over another
- *   PDF cascades neighbors right/down-left and shows the faded cover preview right in that slot!
- * - Smooth automatic scrolling UP/DOWN while dragging near the top or bottom edge.
+ * - Reorder mode:
+ *   - Dedicated right-side gutter hosting a wide, short, draggable rounded-pill scrollbar!
+ *   - Drag gestures live on the stationary parent Box so removing a lifted PDF NEVER cancels the drag!
+ *   - Grabbing `=` picks up immediately; holding any PDF cover (300ms) also picks it up;
+ *     swiping on covers scrolls normally!
+ *   - Holding 1s over another PDF slides neighbors right/down-left and shows the faded cover preview.
+ *   - Smooth automatic scrolling UP/DOWN near top/bottom edge while holding a PDF.
  */
 @Composable
 fun FolderDetailScreen(
@@ -120,6 +132,7 @@ fun FolderDetailScreen(
     var placeholderIndex by remember { mutableStateOf<Int?>(null) }
 
     val latestDragPointer by rememberUpdatedState(dragPointerRoot)
+    val latestHoveredBookId by rememberUpdatedState(hoveredBookId)
 
     LaunchedEffect(books, isReorderMode, draggingBook?.id) {
         if (!isReorderMode && draggingBook == null) {
@@ -137,9 +150,15 @@ fun FolderDetailScreen(
 
     val gridState = rememberLazyGridState()
     var rootOffset by remember { mutableStateOf(Offset.Zero) }
+    var gridContainerOffsetInRoot by remember { mutableStateOf(Offset.Zero) }
     var gridBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
     val cardBounds = remember { mutableStateMapOf<Long, Rect>() }
+    val handleBounds = remember { mutableStateMapOf<Long, Rect>() }
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val handleExpandPx = with(density) { 10.dp.toPx() }
+
+    val latestGridContainerOffset by rememberUpdatedState(gridContainerOffsetInRoot)
 
     // Hold over another PDF cover for 1 second -> shift it right/down-left and show faded cover slot!
     LaunchedEffect(hoveredBookId, draggingBook?.id) {
@@ -149,7 +168,7 @@ fun FolderDetailScreen(
 
         delay(1000L)
 
-        if (draggingBook?.id != active.id) return@LaunchedEffect
+        if (draggingBook?.id != active.id || latestHoveredBookId != targetId) return@LaunchedEffect
         val targetRawIdx = reorderList.indexOfFirst { it.id == targetId }
         if (targetRawIdx < 0) return@LaunchedEffect
 
@@ -162,9 +181,10 @@ fun FolderDetailScreen(
         val insertIdx = reorderList.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
         reorderList.add(insertIdx, active)
         placeholderIndex = insertIdx
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
 
-    // Smooth auto-scroll UP / DOWN while holding a PDF near the top or bottom edge (Video 1 style!)
+    // Smooth auto-scroll UP / DOWN while holding a PDF near the top or bottom edge
     LaunchedEffect(draggingBook?.id) {
         val active = draggingBook ?: return@LaunchedEffect
         val edgeZonePx = with(density) { 108.dp.toPx() }
@@ -187,6 +207,55 @@ fun FolderDetailScreen(
         }
     }
 
+    fun visibleBookIds(): Set<Long> {
+        val validIds = reorderList.map { it.id }.toSet()
+        val visKeys = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+        return validIds.intersect(visKeys)
+    }
+
+    fun startDraggingBook(book: PdfBookEntity, startRoot: Offset) {
+        originalSnapshot = reorderList.toList()
+        draggingBook = book
+        placeholderIndex = null
+        hoveredBookId = null
+        dragPointerRoot = startRoot
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        // Immediately remove picked PDF so neighbors collapse & slide smoothly!
+        // Safe because pointerInput lives on the stationary parent Box!
+        reorderList.removeAll { it.id == book.id }
+    }
+
+    fun updateDraggingBook(pointerRoot: Offset) {
+        dragPointerRoot = pointerRoot
+        hoveredBookId = findHoveredFolderBookId(
+            pointerRoot = pointerRoot,
+            bounds = cardBounds,
+            allowedIds = visibleBookIds(),
+            excludeId = draggingBook?.id
+        )
+    }
+
+    fun finishDraggingBook() {
+        val active = draggingBook
+        if (active != null && placeholderIndex == null) {
+            reorderList.clear()
+            reorderList.addAll(originalSnapshot)
+        }
+        draggingBook = null
+        hoveredBookId = null
+        placeholderIndex = null
+    }
+
+    fun cancelDraggingBook() {
+        if (draggingBook != null) {
+            reorderList.clear()
+            reorderList.addAll(originalSnapshot)
+        }
+        draggingBook = null
+        hoveredBookId = null
+        placeholderIndex = null
+    }
+
     BackHandler {
         when {
             isMultiSelectMode -> {
@@ -194,6 +263,7 @@ fun FolderDetailScreen(
                 selectedBookIds = emptySet()
             }
             isReorderMode -> {
+                cancelDraggingBook()
                 isReorderMode = false
             }
             else -> onBack()
@@ -223,7 +293,10 @@ fun FolderDetailScreen(
                                 isMultiSelectMode = false
                                 selectedBookIds = emptySet()
                             }
-                            isReorderMode -> isReorderMode = false
+                            isReorderMode -> {
+                                cancelDraggingBook()
+                                isReorderMode = false
+                            }
                             else -> onBack()
                         }
                     },
@@ -252,7 +325,7 @@ fun FolderDetailScreen(
                         text = when {
                             isSelectingForTranslate -> "Tap any PDF to translate to Hindi"
                             isMultiSelectMode -> "Tap PDFs to select"
-                            isReorderMode -> "Drag = & hold 1s over any PDF"
+                            isReorderMode -> "Drag = or hold cover, pause 1s over PDF"
                             books.size == 1 -> "1 PDF"
                             else -> "${books.size} PDFs"
                         },
@@ -268,6 +341,7 @@ fun FolderDetailScreen(
                 if (isReorderMode) {
                     Button(
                         onClick = {
+                            cancelDraggingBook()
                             onSaveOrder(reorderList.map { it.id })
                             isReorderMode = false
                         },
@@ -323,7 +397,6 @@ fun FolderDetailScreen(
                         Spacer(modifier = Modifier.width(4.dp))
                     }
 
-                    // Replaced Delete icon with Check-in-Circle Multi-Select toggle!
                     if (books.isNotEmpty() && !isSelectingForTranslate) {
                         IconButton(
                             onClick = {
@@ -454,107 +527,185 @@ fun FolderDetailScreen(
                     }
                 }
             } else {
-                // In Reorder mode: PDFs shrink slightly left (end = 30.dp) to give clean room for the wide pill scrollbar!
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(2),
-                    userScrollEnabled = draggingBook == null,
-                    contentPadding = PaddingValues(
-                        start = if (isReorderMode) 12.dp else 16.dp,
-                        end = if (isReorderMode) 30.dp else 16.dp,
-                        top = 6.dp,
-                        bottom = if (isMultiSelectMode) 96.dp else 28.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(if (isReorderMode) 10.dp else 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                // Stationary parent Box holds pointerInput so removing lifted PDFs NEVER cancels drag!
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .weight(1f)
+                        .fillMaxWidth()
                         .onGloballyPositioned { coords ->
-                            gridBoundsInRoot = coords.boundsInRoot()
+                            gridContainerOffsetInRoot = coords.boundsInRoot().topLeft
                         }
-                        .verticalGridScrollbar(
-                            gridState = gridState,
-                            thumbColor = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            widePill = isReorderMode
-                        )
-                ) {
-                    items(
-                        items = displayedBooks,
-                        key = { it.id }
-                    ) { book ->
-                        val isPlaceholder = draggingBook?.id == book.id
-                        val isSelected = selectedBookIds.contains(book.id)
+                        .pointerInput(isReorderMode) {
+                            if (!isReorderMode) return@pointerInput
+                            val touchSlop = viewConfiguration.touchSlop
+                            awaitEachGesture {
+                                val down = awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial
+                                )
+                                val downRoot = latestGridContainerOffset + down.position
+                                val visibleIds = visibleBookIds()
 
-                        val handleModifier = if (isReorderMode && !isPlaceholder) {
-                            Modifier.pointerInput(book.id, isReorderMode) {
-                                detectDragGestures(
-                                    onDragStart = { localOffset ->
-                                        val origin = cardBounds[book.id]?.topLeft ?: Offset.Zero
-                                        originalSnapshot = reorderList.toList()
-                                        draggingBook = book
-                                        placeholderIndex = null
-                                        dragPointerRoot = origin + localOffset
-                                        hoveredBookId = null
-                                        // Immediately remove picked PDF so neighbors collapse & slide smoothly!
-                                        reorderList.removeAll { it.id == book.id }
-                                    },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        dragPointerRoot += dragAmount
-                                        hoveredBookId = findHoveredBookId(
-                                            dragPointerRoot,
-                                            cardBounds,
-                                            excludeId = draggingBook?.id
-                                        )
-                                    },
-                                    onDragEnd = {
-                                        val active = draggingBook
-                                        if (active != null && placeholderIndex == null) {
-                                            // Released without hovering 1s on another PDF -> restore cleanly
-                                            reorderList.clear()
-                                            reorderList.addAll(originalSnapshot)
+                                // Check `=` handle FIRST (generous +10dp hitbox for instant grab!)
+                                val handleHitId = findHoveredFolderBookId(
+                                    pointerRoot = downRoot,
+                                    bounds = handleBounds,
+                                    allowedIds = visibleIds,
+                                    expandPx = handleExpandPx
+                                )
+
+                                if (handleHitId != null) {
+                                    val book = reorderList.firstOrNull { it.id == handleHitId }
+                                        ?: return@awaitEachGesture
+                                    // Consume down immediately on `=` handle so grid never steals touch!
+                                    down.consume()
+                                    startDraggingBook(book, downRoot)
+                                    val pointerId = down.id
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                finishDraggingBook()
+                                                return@awaitEachGesture
+                                            }
+                                            change.consume()
+                                            updateDraggingBook(latestGridContainerOffset + change.position)
                                         }
-                                        draggingBook = null
-                                        hoveredBookId = null
-                                        placeholderIndex = null
-                                    },
-                                    onDragCancel = {
-                                        reorderList.clear()
-                                        reorderList.addAll(originalSnapshot)
-                                        draggingBook = null
-                                        hoveredBookId = null
-                                        placeholderIndex = null
+                                    } finally {
+                                        if (draggingBook != null) finishDraggingBook()
                                     }
+                                }
+
+                                // Else check PDF cover/body: hold 300ms to lift, or swipe sooner to scroll!
+                                val coverHitId = findHoveredFolderBookId(
+                                    pointerRoot = downRoot,
+                                    bounds = cardBounds,
+                                    allowedIds = visibleIds
+                                ) ?: return@awaitEachGesture
+
+                                val book = reorderList.firstOrNull { it.id == coverHitId }
+                                    ?: return@awaitEachGesture
+                                val pointerId = down.id
+
+                                val longPressTriggered = withTimeoutOrNull(300L) {
+                                    while (true) {
+                                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == pointerId }
+                                            ?: return@withTimeoutOrNull false
+                                        if (!change.pressed) return@withTimeoutOrNull false
+                                        val currentRoot = latestGridContainerOffset + change.position
+                                        if (hypot(currentRoot.x - downRoot.x, currentRoot.y - downRoot.y) > touchSlop) {
+                                            // User is scrolling vertically -> yield cleanly to LazyVerticalGrid
+                                            return@withTimeoutOrNull false
+                                        }
+                                    }
+                                    @Suppress("UNREACHABLE_CODE")
+                                    false
+                                } == null
+
+                                if (!longPressTriggered) return@awaitEachGesture
+
+                                startDraggingBook(book, downRoot)
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            finishDraggingBook()
+                                            return@awaitEachGesture
+                                        }
+                                        change.consume()
+                                        updateDraggingBook(latestGridContainerOffset + change.position)
+                                    }
+                                } finally {
+                                    if (draggingBook != null) finishDraggingBook()
+                                }
+                            }
+                        }
+                ) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(2),
+                            userScrollEnabled = draggingBook == null,
+                            contentPadding = PaddingValues(
+                                start = if (isReorderMode) 12.dp else 16.dp,
+                                end = if (isReorderMode) 6.dp else 16.dp,
+                                top = 6.dp,
+                                bottom = if (isMultiSelectMode) 96.dp else 28.dp
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(if (isReorderMode) 10.dp else 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .onGloballyPositioned { coords ->
+                                    gridBoundsInRoot = coords.boundsInRoot()
+                                }
+                                .then(
+                                    if (!isReorderMode) {
+                                        Modifier.verticalGridScrollbar(
+                                            gridState = gridState,
+                                            thumbColor = MaterialTheme.colorScheme.primary,
+                                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            widePill = false
+                                        )
+                                    } else Modifier
+                                )
+                        ) {
+                            items(
+                                items = displayedBooks,
+                                key = { it.id }
+                            ) { book ->
+                                val isPlaceholder = draggingBook?.id == book.id
+                                val isSelected = selectedBookIds.contains(book.id)
+
+                                PdfCard(
+                                    book = book,
+                                    coverPath = getCoverPath(book.coverFileName),
+                                    isDropPlaceholder = isPlaceholder,
+                                    isSelectForTranslate = isSelectingForTranslate,
+                                    isMultiSelectMode = isMultiSelectMode,
+                                    isSelected = isSelected,
+                                    isReorderMode = isReorderMode,
+                                    onHandleBoundsChanged = { rect ->
+                                        handleBounds[book.id] = rect
+                                    },
+                                    modifier = Modifier
+                                        .animateItem()
+                                        .onGloballyPositioned { coords ->
+                                            cardBounds[book.id] = coords.boundsInRoot()
+                                        },
+                                    onClick = {
+                                        when {
+                                            isMultiSelectMode -> {
+                                                selectedBookIds = if (isSelected) selectedBookIds - book.id
+                                                else selectedBookIds + book.id
+                                            }
+                                            isSelectingForTranslate -> onSelectForTranslate(book)
+                                            else -> onOpenBook(book.id)
+                                        }
+                                    },
+                                    onMenuClick = { actionTargetBook = book }
                                 )
                             }
-                        } else null
+                        }
 
-                        PdfCard(
-                            book = book,
-                            coverPath = getCoverPath(book.coverFileName),
-                            isDropPlaceholder = isPlaceholder,
-                            isSelectForTranslate = isSelectingForTranslate,
-                            isMultiSelectMode = isMultiSelectMode,
-                            isSelected = isSelected,
-                            reorderHandleModifier = handleModifier,
-                            modifier = Modifier
-                                .animateItem()
-                                .onGloballyPositioned { coords ->
-                                    cardBounds[book.id] = coords.boundsInRoot()
-                                },
-                            onClick = {
-                                when {
-                                    isMultiSelectMode -> {
-                                        selectedBookIds = if (isSelected) selectedBookIds - book.id
-                                        else selectedBookIds + book.id
-                                    }
-                                    isSelectingForTranslate -> onSelectForTranslate(book)
-                                    else -> onOpenBook(book.id)
-                                }
-                            },
-                            onMenuClick = { actionTargetBook = book }
-                        )
+                        // Dedicated wide right-side gutter with short, chunky, interactive pill scrollbar!
+                        if (isReorderMode) {
+                            DraggablePillScrollbar(
+                                gridState = gridState,
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .width(42.dp)
+                                    .fillMaxHeight()
+                                    .padding(end = 4.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -578,6 +729,7 @@ fun FolderDetailScreen(
             onDeleteAction = { showBulkDeleteDialog = true },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .zIndex(20f)
                 .padding(bottom = 12.dp)
         )
 
@@ -592,6 +744,7 @@ fun FolderDetailScreen(
                 book = activeDrag,
                 coverPath = getCoverPath(activeDrag.coverFileName),
                 modifier = Modifier
+                    .zIndex(30f)
                     .offset { IntOffset(x, y) }
                     .size(width = 126.dp, height = 168.dp)
             )
@@ -624,12 +777,16 @@ fun FolderDetailScreen(
     }
 }
 
-private fun findHoveredBookId(
+private fun findHoveredFolderBookId(
     pointerRoot: Offset,
     bounds: Map<Long, Rect>,
-    excludeId: Long? = null
+    allowedIds: Set<Long>,
+    excludeId: Long? = null,
+    expandPx: Float = 0f
 ): Long? {
     return bounds.entries.firstOrNull { (id, rect) ->
-        id != excludeId && rect.contains(pointerRoot)
+        if (id == excludeId || id !in allowedIds) return@firstOrNull false
+        val target = if (expandPx > 0f) rect.inflate(expandPx) else rect
+        target.contains(pointerRoot)
     }?.key
 }

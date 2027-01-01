@@ -37,10 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,11 +80,13 @@ fun PdfCard(
     coverPath: String?,
     isBeingDragged: Boolean = false,
     isDropPlaceholder: Boolean = false,
+    isDragMode: Boolean = false,
     showDragHint: Boolean = false,
     isSelectForTranslate: Boolean = false,
     isMultiSelectMode: Boolean = false,
     isSelected: Boolean = false,
-    reorderHandleModifier: Modifier? = null,
+    isReorderMode: Boolean = false,
+    onHandleBoundsChanged: ((Rect) -> Unit)? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
@@ -89,7 +94,7 @@ fun PdfCard(
 ) {
     val coverBitmap = rememberCoverBitmap(coverPath)
     val percent = book.progressPercent
-    val isReorder = reorderHandleModifier != null
+    val isReorder = isReorderMode
 
     Column(
         modifier = modifier
@@ -117,13 +122,13 @@ fun PdfCard(
                     isMultiSelectMode && isSelected -> MaterialTheme.colorScheme.primary
                     isMultiSelectMode -> MaterialTheme.colorScheme.outline
                     isSelectForTranslate -> MaterialTheme.colorScheme.primary
-                    showDragHint || isReorder -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                    isDragMode || showDragHint || isReorder -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
                     else -> MaterialTheme.colorScheme.outlineVariant
                 },
                 shape = RoundedCornerShape(16.dp)
             )
             .combinedClickable(
-                enabled = !showDragHint && !isReorder && !isDropPlaceholder,
+                enabled = !isDragMode && !showDragHint && !isReorder && !isDropPlaceholder,
                 onClick = onClick,
                 onLongClick = if (!isMultiSelectMode && onLongClick != null) onLongClick else null
             )
@@ -322,8 +327,10 @@ fun PdfCard(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
-                        .then(reorderHandleModifier)
+                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f))
+                        .onGloballyPositioned { coords ->
+                            onHandleBoundsChanged?.invoke(coords.boundsInRoot())
+                        }
                         .testTag("pdf_reorder_handle_${book.id}"),
                     contentAlignment = Alignment.Center
                 ) {

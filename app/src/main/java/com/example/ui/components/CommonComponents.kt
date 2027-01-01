@@ -63,9 +63,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.EyeCareDeepTint
 import com.example.ui.theme.EyeCareWarmBase
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Applies Dim Light (-5..+5) and Eye Care (0..5) visual overlay directly over PDF page content.
@@ -168,6 +179,114 @@ fun Modifier.verticalGridScrollbar(
                 size = Size(barWidth, thumbHeight),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
             )
+        }
+    }
+}
+
+/**
+ * Wide, short, interactive rounded-pill scrollbar placed in a dedicated right gutter
+ * (matching the reorder video: generous right-side space, short chunky capsule thumb,
+ * and smooth touch dragging to fast-scroll through the grid).
+ */
+@Composable
+fun DraggablePillScrollbar(
+    gridState: LazyGridState,
+    thumbColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+
+    val scrollInfo by remember {
+        derivedStateOf {
+            val info = gridState.layoutInfo
+            val total = info.totalItemsCount
+            val visibleItems = info.visibleItemsInfo
+            val visibleCount = visibleItems.size
+            val canScroll = total > visibleCount && visibleCount > 0 &&
+                (gridState.canScrollForward || gridState.canScrollBackward)
+
+            if (!canScroll) {
+                Triple(false, 0f, total)
+            } else {
+                // Smooth continuous scroll fraction accounting for sub-item offset
+                val firstItem = visibleItems.first()
+                val avgRowHeight = (firstItem.size.height + info.mainAxisItemSpacing).coerceAtLeast(1)
+                val firstIdx = gridState.firstVisibleItemIndex.toFloat()
+                val offsetFrac = (gridState.firstVisibleItemScrollOffset.toFloat() / avgRowHeight).coerceIn(0f, 1f)
+                val maxIdx = (total - visibleCount).coerceAtLeast(1).toFloat()
+                val fraction = ((firstIdx + offsetFrac) / maxIdx).coerceIn(0f, 1f)
+                Triple(true, fraction, total)
+            }
+        }
+    }
+
+    val (showScrollbar, scrollFraction, totalItems) = scrollInfo
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        if (showScrollbar) {
+            val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(80f)
+            val thumbHeightDp = 52.dp
+            val thumbWidthDp = 18.dp
+            val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+            val scrollableTrackPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+            val thumbTopPx = (scrollableTrackPx * scrollFraction).roundToInt()
+
+            fun scrollToY(yPx: Float) {
+                val frac = ((yPx - thumbHeightPx / 2f) / scrollableTrackPx).coerceIn(0f, 1f)
+                val visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
+                val maxFirstIndex = (totalItems - visibleCount).coerceAtLeast(0)
+                val targetIndex = (frac * maxFirstIndex).roundToInt().coerceIn(0, maxFirstIndex)
+                scope.launch {
+                    gridState.scrollToItem(targetIndex)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(34.dp)
+                    .pointerInput(totalItems, scrollableTrackPx) {
+                        detectTapGestures { offset ->
+                            scrollToY(offset.y)
+                        }
+                    }
+                    .pointerInput(totalItems, scrollableTrackPx) {
+                        detectVerticalDragGestures(
+                            onDragStart = { offset -> scrollToY(offset.y) },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                scrollToY(change.position.y)
+                            }
+                        )
+                    }
+                    .testTag("reorder_pill_scrollbar"),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                // Subtle slim guide track behind the wide pill thumb
+                Box(
+                    modifier = Modifier
+                        .width(12.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(trackColor.copy(alpha = 0.42f))
+                )
+
+                // Short, wide, chunky rounded-pill thumb matching the reorder video
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(0, thumbTopPx) }
+                        .size(width = thumbWidthDp, height = thumbHeightDp)
+                        .clip(RoundedCornerShape(50))
+                        .background(thumbColor.copy(alpha = 0.96f))
+                )
+            }
         }
     }
 }
