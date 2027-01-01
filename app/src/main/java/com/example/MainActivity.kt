@@ -99,6 +99,8 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderBooks by viewModel.openedFolderBooks.collectAsStateWithLifecycle()
     val activeReaderBook by viewModel.activeReaderBook.collectAsStateWithLifecycle()
+    val restoredBookInitialPage by viewModel.restoredBookInitialPage.collectAsStateWithLifecycle()
+    val isRestoringScreen by viewModel.isRestoringScreen.collectAsStateWithLifecycle()
     val isSettingsOpen by viewModel.isSettingsOpen.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
 
@@ -157,7 +159,17 @@ fun FlipShelfApp(viewModel: MainViewModel) {
         }
     }
 
+    val activeReaderBookId by viewModel.activeReaderBookId.collectAsStateWithLifecycle()
+
     FlipShelfTheme(darkTheme = isDark) {
+        if (isRestoringScreen || (activeReaderBookId != null && activeReaderBook == null)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            )
+            return@FlipShelfTheme
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -362,8 +374,11 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                     settings = settings,
                     pdfPageEngine = viewModel.pdfPageEngine,
                     soundPlayer = viewModel.soundPlayer,
+                    initialPageOverride = restoredBookInitialPage,
                     onSaveAndExit = { lastPage -> viewModel.closeReader(lastPage) },
-                    onSaveProgress = { lastPage -> viewModel.saveReadingProgress(readerBook.id, lastPage) },
+                    onSaveProgress = { lastPage, flushSync ->
+                        viewModel.saveReadingProgress(readerBook.id, lastPage, flushSync)
+                    },
                     onSaveBookmark = { page, x, y -> viewModel.saveBookmark(readerBook.id, page, x, y) },
                     onSoundToggle = viewModel::setSoundEnabled,
                     onLandscapeToggle = viewModel::setReaderLandscape

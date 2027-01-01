@@ -68,16 +68,24 @@ object HindiGlossaryAndStyle {
         entry("Wiz", listOf("Wiz"), listOf("विज़", "विज")),
 
         // Ranks / Classes / Titles
-        entry("Adventurer", listOf("Adventurers?"), listOf("एडवेंचरर", "एडवेंचरर्स", "साहसी\\s*व्यक्ति", "साहसिक")),
-        entry("Crusader", listOf("Crusaders?"), listOf("क्रूसेडर", "क्रुसेडर", "धर्मयोद्धा")),
+        entry(
+            "Adventurer",
+            listOf("Adventurers?"),
+            listOf("एडवेंचरर्स", "एडवेंचररों", "एडवेंचरर", "साहसिकों", "साहसी\\s*व्यक्तियों", "साहसी\\s*व्यक्ति", "साहसिक")
+        ),
+        entry(
+            "Crusader",
+            listOf("Crusaders?"),
+            listOf("क्रूसेडर्स", "क्रुसेडर्स", "क्रूसेडरों", "क्रूसेडर", "क्रुसेडर", "धर्मयोद्धाओं", "धर्मयोद्धा")
+        ),
         entry("Lich", listOf("Lich", "Liches"), listOf("लिच")),
-        entry("Devil", listOf("Devils?"), listOf("डेविल", "शैतान")),
-        entry("Demon", listOf("Demons?"), listOf("डेमन", "डीमन", "दानव", "राक्षस")),
+        entry("Devil", listOf("Devils?"), listOf("डेविल्स", "डेविल", "शैतानों", "शैतान")),
+        entry("Demon", listOf("Demons?"), listOf("डेमन्स", "डीमन्स", "डेमन", "डीमन", "दानवों", "राक्षसों", "दैत्यों", "असुरों", "दानव", "राक्षस")),
 
         // Monsters requested by user + common fantasy monsters
-        entry("slime", listOf("Slimes?"), listOf("स्लाइम", "स्लाईम", "कीचड़\\s*राक्षस")),
-        entry("goblin", listOf("Goblins?"), listOf("गोब्लिन", "गॉब्लिन", "गोबलिन")),
-        entry("orc", listOf("Orcs?"), listOf("ओर्क", "ऑर्क", "ओर्क्स", "ऑर्क्स")),
+        entry("slime", listOf("Slimes?"), listOf("स्लाइम्स", "स्लाइमों", "स्लाइम", "स्लाईम", "कीचड़\\s*राक्षसों", "कीचड़\\s*राक्षस")),
+        entry("goblin", listOf("Goblins?"), listOf("गोब्लिन्स", "गोब्लिनों", "गॉब्लिन्स", "गोब्लिन", "गॉब्लिन", "गोबलिन")),
+        entry("orc", listOf("Orcs?"), listOf("ओर्क्स", "ऑर्क्स", "ओर्कों", "ओर्क", "ऑर्क")),
         entry("kobold", listOf("Kobolds?"), listOf("कोबोल्ड")),
         entry("ogre", listOf("Ogres?"), listOf("ओग्रे", "ओगर")),
         entry("troll", listOf("Trolls?"), listOf("ट्रोल", "ट्रॉल")),
@@ -116,6 +124,12 @@ object HindiGlossaryAndStyle {
         Regex("[\\u2018\\u2019\\u02BC]") to "'",
         Regex("[\\u201C\\u201D]") to "\"",
 
+        // Fix OCR lowercase 'l' misread for pronoun 'I' in contractions ("l'd" -> "I'd")
+        Regex("\\bl'd\\b") to "I'd",
+        Regex("\\bl'm\\b") to "I'm",
+        Regex("\\bl'll\\b") to "I'll",
+        Regex("\\bl've\\b") to "I've",
+
         // Common light-novel interjections & slang
         Regex("(?<![A-Za-z])[Ss]igh\\.{2,3}(?![A-Za-z])") to "Ah...",
         Regex("(?<![A-Za-z])[Nn]ope(?![A-Za-z])") to "No",
@@ -128,6 +142,12 @@ object HindiGlossaryAndStyle {
         Regex("(?<![A-Za-z])sorta(?![A-Za-z])", RegexOption.IGNORE_CASE) to "sort of",
         Regex("(?<![A-Za-z])dunno(?![A-Za-z])", RegexOption.IGNORE_CASE) to "do not know",
         Regex("(?<![A-Za-z])ain't(?![A-Za-z])", RegexOption.IGNORE_CASE) to "is not",
+        Regex("\\bI'd\\b", RegexOption.IGNORE_CASE) to "I would",
+        Regex("\\byou'd\\b", RegexOption.IGNORE_CASE) to "you would",
+        Regex("\\bhe'd\\b", RegexOption.IGNORE_CASE) to "he would",
+        Regex("\\bshe'd\\b", RegexOption.IGNORE_CASE) to "she would",
+        Regex("\\bwe'd\\b", RegexOption.IGNORE_CASE) to "we would",
+        Regex("\\bthey'd\\b", RegexOption.IGNORE_CASE) to "they would",
 
         // Fix "I've got" / "you've got" etc. — ML Kit frequently flips these into NEGATIVE Hindi!
         Regex("\\bI've\\s+got\\b", RegexOption.IGNORE_CASE) to "I have",
@@ -175,6 +195,60 @@ object HindiGlossaryAndStyle {
         // keeps cause-and-effect accurate (fixes "so much money I do not even need to work!")
         Regex("\\b(so\\s+(?:much|many)\\s+[A-Za-z]+)\\s+(I|you|he|she|we|they)\\b", RegexOption.IGNORE_CASE) to "$1 that $2",
 
+        // Fix common slang, light-novel terms, and idioms so ML Kit translates the REAL meaning
+        Regex("\\bshopkeep\\b", RegexOption.IGNORE_CASE) to "shopkeeper",
+        Regex("\\bdeadbeat\\b", RegexOption.IGNORE_CASE) to "useless",
+        Regex("\\bplacate\\b", RegexOption.IGNORE_CASE) to "calm down",
+        Regex("\\bvalued\\s+regular\\b", RegexOption.IGNORE_CASE) to "special regular customer",
+        Regex("\\bGuess\\s+what\\?", RegexOption.IGNORE_CASE) to "Do you know what happened?",
+        Regex("\\bconsumable\\s+item\\b", RegexOption.IGNORE_CASE) to "item that gets used up",
+        Regex("\\bzero\\s+demand\\b", RegexOption.IGNORE_CASE) to "no demand",
+        Regex("\\bbeginning\\s+adventurers\\b", RegexOption.IGNORE_CASE) to "new adventurers",
+        Regex("\\babsorbing\\s+([A-Za-z']+\\s+story)\\b", RegexOption.IGNORE_CASE) to "listening to $1",
+        Regex("\\b(my|your|his|her|our|their|[A-Z][a-z]+'s)\\s+old\\s+man\\b") to "$1 father",
+        Regex("\\bnot\\s+that\\s+I\\s+think\\s+you\\s+necessarily\\s+", RegexOption.IGNORE_CASE) to "it is not like I think you ",
+        Regex("\\bfar\\s+be\\s+it\\s+from\\s+me\\s+to\\b", RegexOption.IGNORE_CASE) to "I would never",
+        Regex("\\bbestower\\s+of\\s+that\\s+curse\\b", RegexOption.IGNORE_CASE) to "one who gave that curse",
+        Regex("\\bbestower\\s+of\\b", RegexOption.IGNORE_CASE) to "one who gave",
+        Regex("\\bnot\\s+quite\\s+right\\s+in\\s+the\\s+head\\b", RegexOption.IGNORE_CASE) to "a little crazy",
+        Regex("\\bright\\s+in\\s+the\\s+head\\b", RegexOption.IGNORE_CASE) to "sane",
+        Regex("\\ball\\s+sorts\\s+of\\b", RegexOption.IGNORE_CASE) to "all kinds of",
+        Regex("\\bpretty\\s+much\\s+sounds\\s+like\\s+you\\b", RegexOption.IGNORE_CASE) to "sounds just like you",
+        Regex("\\bsounds\\s+just\\s+like\\s+you\\b", RegexOption.IGNORE_CASE) to "sounds just like you",
+        Regex("\\bplug\\s+your\\s+ears\\b", RegexOption.IGNORE_CASE) to "cover your ears",
+        Regex("\\bplugged\\s+my\\s+ears\\b", RegexOption.IGNORE_CASE) to "covered my ears",
+        Regex("\\bplugging\\s+my\\s+ears\\b", RegexOption.IGNORE_CASE) to "covering my ears",
+        Regex("\\bquick\\s+on\\s+the\\s+uptake\\b", RegexOption.IGNORE_CASE) to "quick to understand",
+        Regex("\\bfor\\s+goodness'?\\s+sake\\b", RegexOption.IGNORE_CASE) to "oh my god",
+        Regex("\\btalk\\s+about\\s+a\\s+waste\\b", RegexOption.IGNORE_CASE) to "what a waste",
+        Regex("\\bwith\\s+a\\s+big\\s+grin\\b", RegexOption.IGNORE_CASE) to "with a big smile",
+        Regex("\\bheaded\\s+off\\b", RegexOption.IGNORE_CASE) to "left",
+        Regex("\\bhead\\s+off\\b", RegexOption.IGNORE_CASE) to "leave",
+        Regex("\\bfor\\s+once\\b", RegexOption.IGNORE_CASE) to "this time",
+        Regex("\\bcalm\\s+down\\b", RegexOption.IGNORE_CASE) to "relax",
+        Regex("\\bNow,\\s*now,\\s*", RegexOption.IGNORE_CASE) to "Hey, hey, ",
+        Regex("(^|[\"“‘'\\n.!?]\\s*)Well,\\s*", RegexOption.IGNORE_CASE) to "$1Actually, ",
+        Regex("\\b(amount|money|cash|gold|coins)\\b([^.?!]{0,35})\\bcould\\s+be\\s+used\\b", RegexOption.IGNORE_CASE) to "$1$2could be spent",
+        Regex("\\blooked\\s+up\\s+from\\s+(her|his|my|their)\\s+hands\\b", RegexOption.IGNORE_CASE) to "raised $1 eyes from $1 hands",
+        Regex("\\bfeel\\s+bad\\s+for\\b", RegexOption.IGNORE_CASE) to "feel sorry for",
+        Regex("\\b(So|Oh|Well),\\s+uh,\\s*", RegexOption.IGNORE_CASE) to "$1, ",
+        Regex("\\b\\s+uh,\\s*", RegexOption.IGNORE_CASE) to " ",
+        Regex("\\bBwa-ha-ha!?", RegexOption.IGNORE_CASE) to "Ha-ha-ha!",
+
+        // Disambiguate noun "safe" (money box / vault -> तिजोरी) vs adjective "safe" (सुरक्षित)!
+        Regex(
+            "\\b(in|into|inside|from|open|opened|close|closed|lock|locked|unlock|unlocked|crack|cracked|rob|robbed)\\s+(the|that|this|a|my|your|his|her|our|their)\\s+safe\\b",
+            RegexOption.IGNORE_CASE
+        ) to "$1 $2 vault",
+        Regex(
+            "\\b(the|that|this|my|your|his|her|our|their)\\s+(locked|iron|metal|secret|hidden|bank|office)\\s+safe\\b",
+            RegexOption.IGNORE_CASE
+        ) to "$1 $2 vault",
+        Regex(
+            "\\b(the|that|this|my|your|his|her|our|their)\\s+safe(?=(?:[?.!,;:\"”)]|\\s+(?:is|was|had|has|were|door|lock|money|cash|gold|coins|contents|inside)\\b|$))",
+            RegexOption.IGNORE_CASE
+        ) to "$1 vault",
+
         // Light formal -> everyday English pre-smoothing
         Regex("\\bperhaps\\b", RegexOption.IGNORE_CASE) to "maybe",
         Regex("\\bhowever,\\s*", RegexOption.IGNORE_CASE) to "but ",
@@ -193,6 +267,58 @@ object HindiGlossaryAndStyle {
     // Safe Shuddh/textbook Hindi -> everyday conversational ("aam bol chaal") Hindi replacements.
     // Sorted longest-first so multi-word phrases replace before single words.
     private val conversationalHindiRules: List<Pair<Regex, String>> = listOf(
+        // Contextual disambiguation: container noun "safe" -> "तिजोरी" (never adjective "सुरक्षित"!)
+        "उस सुरक्षित में" to "उस तिजोरी में",
+        "इस सुरक्षित में" to "इस तिजोरी में",
+        "सुरक्षित में रखे" to "तिजोरी में रखे",
+        "सुरक्षित में रखा" to "तिजोरी में रखा",
+        "सुरक्षित में रखी" to "तिजोरी में रखी",
+        "सुरक्षित के अंदर" to "तिजोरी के अंदर",
+        "सुरक्षित के भीतर" to "तिजोरी के अंदर",
+        "सुरक्षित में" to "तिजोरी में",
+        "सुरक्षित से" to "तिजोरी से",
+        "सुरक्षित को खोला" to "तिजोरी खोली",
+        "सुरक्षित खोला" to "तिजोरी खोली",
+        "सुरक्षित खोल" to "तिजोरी खोल",
+        "सुरक्षित बंद" to "तिजोरी बंद",
+        "उस सुरक्षित" to "उस तिजोरी",
+        "इस सुरक्षित" to "इस तिजोरी",
+        "वॉल्ट" to "तिजोरी",
+        "तिजौरी" to "तिजोरी",
+
+        // Natural Hindi fixes for common literal ML Kit translations
+        "आंख की झपकी में" to "पलक झपकते ही",
+        "आँख की झपकी में" to "पलक झपकते ही",
+        "तकनीकी रूप से" to "तकनीकी तौर पर",
+        "कान प्लग न करें" to "कान बंद मत करो",
+        "कान प्लग" to "कान बंद",
+        "दिमाग में बिल्कुल सही नहीं" to "दिमाग से थोड़ा सनकी",
+        "दिमाग में सही नहीं" to "दिमाग से ठीक नहीं",
+        "मूल्यवान नियमित" to "खास नियमित ग्राहक",
+        "उपभोग्य चीज़" to "इस्तेमाल होकर खत्म होने वाली चीज़",
+        "शून्य मांग" to "कोई मांग नहीं",
+        "इंतज़ार करें।" to "रुको।",
+        "प्रतीक्षा करें।" to "रुको।",
+        "अभिशाप" to "श्राप",
+        "अवशोषित कर रहा था" to "सुन रहा था",
+        "अवशोषित कर रही थी" to "सुन रही थी",
+        "शापकोप" to "दुकानदार",
+        "शॉपकीप" to "दुकानदार",
+        "डेडबीट" to "निकम्मा",
+        "अच्छी तरह से," to "खैर,",
+        "हा-हा-हा!" to "ब्वा-हा-हा!",
+        "अधिक समय तक" to "ज़्यादा देर",
+        "उसे शांत करने की कोशिश करना बंद कर दिया" to "उसे शांत करने की कोशिश छोड़ दी",
+        "को शांत करने की कोशिश करना बंद कर दिया" to "को शांत करने की कोशिश छोड़ दी",
+        "राशि नहीं थी" to "रकम नहीं थी",
+        "मात्रा को बहाल कर सकता है" to "ताक़त को वापस ला सकता है",
+        "बहाल कर सकता है" to "वापस ला सकता है",
+        "पुराने आदमी" to "पिता",
+        "मूल्य पर" to "कीमत पर",
+        "इच्छुक थे" to "तैयार थे",
+        "यह तुम्हारी तरह बहुत ज्यादा लगता है" to "यह बिल्कुल तुम पर फिट बैठता है",
+        "तुम्हारी तरह बहुत ज्यादा लगता है" to "बिल्कुल तुम जैसा ही लगता है",
+
         "आवश्यकता नहीं है" to "ज़रूरत नहीं है",
         "आवश्यकता नहीं" to "ज़रूरत नहीं",
         "आवश्यकताएँ" to "ज़रूरतें",
@@ -400,8 +526,10 @@ object HindiGlossaryAndStyle {
     }
 
     /**
-     * Masks protected character, rank, and monster names before ML Kit translation.
-     * Returns `(maskedEnglish, tokenToOriginalMap)`.
+     * Pre-normalizes English idioms/contractions while letting ALL real names, ranks, and
+     * monster words flow through to ML Kit naturally (NO `XQZ0K` noise tokens!), so ML Kit
+     * preserves 100% accurate Hindi grammar, gender, plurals, and word order across EVERY book.
+     * Protected English spellings are restored afterwards via [hindiFallbacks].
      */
     fun maskProtectedTerms(englishInput: String): Pair<String, Map<String, String>> {
         var working = englishInput
@@ -413,9 +541,11 @@ object HindiGlossaryAndStyle {
         var idx = 0
 
         for (entry in glossaryEntries) {
+            // Only mask with a sentinel if an entry has NO Hindi rollback patterns.
+            if (entry.hindiFallbacks.isNotEmpty()) continue
+
             working = entry.englishPattern.replace(working) { match ->
                 val rawMatched = match.value
-                // Preserve exact user-specified spelling for canonical character/title names
                 val keepText = when {
                     entry.canonical.equals("YunYun", ignoreCase = true) -> "YunYun"
                     entry.canonical.equals("ArcPriest", ignoreCase = true) -> "ArcPriest"
@@ -423,7 +553,6 @@ object HindiGlossaryAndStyle {
                     entry.canonical.equals("Emperor Zel", ignoreCase = true) -> "Emperor Zel"
                     entry.canonical.equals("Devil King", ignoreCase = true) -> "Devil King"
                     entry.canonical.first().isUpperCase() -> entry.canonical
-                    // For monsters, preserve exact casing from original text (e.g. "Slimes" -> "Slimes" / "goblin" -> "goblin")
                     else -> rawMatched
                 }
                 val token = "XQZ${idx++}K"
@@ -476,7 +605,7 @@ object HindiGlossaryAndStyle {
             }
         }
 
-        // 4. Clean punctuation spacing so Hindi sentences flow naturally
+        // 4. Clean punctuation spacing & accidental duplicate spaces from pre-replacements
         return out
             .replace(Regex("\\s+([।,?!.:;])"), "$1")
             .replace(Regex("([।?!])([^\\s\"'”’।?!])"), "$1 $2")

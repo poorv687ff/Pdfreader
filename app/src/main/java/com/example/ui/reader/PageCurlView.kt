@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -34,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -78,6 +80,13 @@ fun FlipBookCanvas(
     pageKey: Any,
     modifier: Modifier = Modifier
 ) {
+    val latestCanGoNext by rememberUpdatedState(canGoNext)
+    val latestCanGoPrev by rememberUpdatedState(canGoPrev)
+    val latestOnFlipNext by rememberUpdatedState(onFlipNextComplete)
+    val latestOnFlipPrev by rememberUpdatedState(onFlipPrevComplete)
+    val latestOnFlipStarted by rememberUpdatedState(onFlipStarted)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTapCenter)
+
     val scope = rememberCoroutineScope()
     val curlProgress = remember(pageKey) { Animatable(0f) }
     var isForwardCurl by remember(pageKey) { mutableStateOf(true) }
@@ -86,28 +95,32 @@ fun FlipBookCanvas(
     // Vertical grab anchor: 0f = top corner, 1f = bottom corner
     var dragAnchorY by remember(pageKey) { mutableFloatStateOf(0.84f) }
 
-    fun animateFlip(forward: Boolean, durationMs: Int = 340) {
+    fun animateFlip(forward: Boolean, durationMs: Int = 300) {
         if (isAnimating || isZoomMode) return
-        if (forward && !canGoNext) return
-        if (!forward && !canGoPrev) return
+        if (forward && !latestCanGoNext) return
+        if (!forward && !latestCanGoPrev) return
         isAnimating = true
         isForwardCurl = forward
         dragAnchorY = if (forward) 0.82f else 0.78f
-        onFlipStarted(forward)
+        latestOnFlipStarted(forward)
         scope.launch {
-            curlProgress.snapTo(0f)
-            curlProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
-            )
-            isAnimating = false
-            if (forward) onFlipNextComplete() else onFlipPrevComplete()
+            try {
+                curlProgress.snapTo(0f)
+                curlProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                )
+                isAnimating = false
+                if (forward) latestOnFlipNext() else latestOnFlipPrev()
+            } finally {
+                isAnimating = false
+            }
         }
     }
 
     LaunchedEffect(externalFlipCommand?.id) {
         val cmd = externalFlipCommand ?: return@LaunchedEffect
-        animateFlip(forward = cmd.forward, durationMs = 260)
+        animateFlip(forward = cmd.forward, durationMs = 240)
     }
 
     Box(
@@ -125,8 +138,6 @@ fun FlipBookCanvas(
                             currentScale = newScale
                             val w = size.width.toFloat()
                             val h = size.height.toFloat()
-                            // When zoomed in, allow dragging freely anywhere over the enlarged page;
-                            // when at 1.0x, smoothly allow small freedom and pull back cleanly when pinched out.
                             val maxPanX = (w * (newScale - 1f)) * 0.5f + w * 0.08f
                             val maxPanY = (h * (newScale - 1f)) * 0.5f + h * 0.08f
                             currentOffset = if (newScale <= 1.02f && zoom < 1f) {
@@ -142,87 +153,113 @@ fun FlipBookCanvas(
                     }
                 } else {
                     Modifier
-                        .pointerInput(pageKey, canGoNext, canGoPrev, isAnimating) {
+                        .pointerInput(pageKey) {
                             detectTapGestures(
                                 onTap = {
-                                    if (!isAnimating) onSingleTapCenter()
+                                    if (!isAnimating) latestOnSingleTap()
                                 },
                                 onDoubleTap = { offset ->
-                                    // Narrower right-edge zone (rightmost ~28%) so middle/left taps never flip!
-                                    if (!isAnimating && offset.x >= size.width * 0.72f && canGoNext) {
-                                        animateFlip(forward = true, durationMs = 380)
+                                    if (!isAnimating && offset.x >= size.width * 0.72f && latestCanGoNext) {
+                                        animateFlip(forward = true, durationMs = 340)
                                     }
                                 }
                             )
                         }
-                        .pointerInput(pageKey, canGoNext, canGoPrev, isAnimating) {
+                        .pointerInput(pageKey) {
+                            val velocityTracker = VelocityTracker()
                             var accumulatedDx = 0f
+                            var liveProgress = 0f
+                            var activeDrag = false
+                            var dragForward = true
                             detectDragGestures(
                                 onDragStart = { start ->
-                                    if (isAnimating) return@detectDragGestures
+                                    if (isAnimating) {
+                                        activeDrag = false
+                                        return@detectDragGestures
+                                    }
+                                    velocityTracker.resetTracking()
                                     accumulatedDx = 0f
+                                    liveProgress = 0f
                                     dragAnchorY = (start.y / size.height.toFloat().coerceAtLeast(1f))
                                         .coerceIn(0.05f, 0.95f)
+                                    activeDrag = false
                                     isDragging = false
                                 },
                                 onDrag = { change, dragAmount ->
                                     if (isAnimating) return@detectDragGestures
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     accumulatedDx += dragAmount.x
                                     val w = size.width.toFloat().coerceAtLeast(1f)
-                                    if (!isDragging && abs(accumulatedDx) > 7f) {
+                                    if (!activeDrag && abs(accumulatedDx) > 4f) {
                                         val goingForward = accumulatedDx < 0f
-                                        if ((goingForward && canGoNext) || (!goingForward && canGoPrev)) {
+                                        if ((goingForward && latestCanGoNext) || (!goingForward && latestCanGoPrev)) {
+                                            dragForward = goingForward
                                             isForwardCurl = goingForward
+                                            activeDrag = true
                                             isDragging = true
                                         }
                                     }
-                                    if (isDragging) {
+                                    if (activeDrag) {
                                         change.consume()
-                                        // Smoothly track vertical corner height so user can bend top or bottom freely!
                                         dragAnchorY = (change.position.y / size.height.toFloat().coerceAtLeast(1f))
                                             .coerceIn(0.05f, 0.95f)
-                                        val p = if (isForwardCurl) {
-                                            (-accumulatedDx / (w * 0.88f)).coerceIn(0f, 1f)
+                                        val p = if (dragForward) {
+                                            (-accumulatedDx / (w * 0.78f)).coerceIn(0f, 1f)
                                         } else {
-                                            (accumulatedDx / (w * 0.88f)).coerceIn(0f, 1f)
+                                            (accumulatedDx / (w * 0.78f)).coerceIn(0f, 1f)
                                         }
-                                        scope.launch { curlProgress.snapTo(p) }
+                                        liveProgress = p
+                                        scope.launch {
+                                            if (!isAnimating) curlProgress.snapTo(p)
+                                        }
                                     }
                                 },
                                 onDragEnd = {
-                                    if (!isDragging || isAnimating) return@detectDragGestures
+                                    if (!activeDrag || isAnimating) {
+                                        activeDrag = false
+                                        isDragging = false
+                                        return@detectDragGestures
+                                    }
+                                    activeDrag = false
                                     isDragging = false
-                                    val p = curlProgress.value
-                                    val shouldComplete = p > 0.25f
+                                    val p = liveProgress
+                                    val vx = velocityTracker.calculateVelocity().x
+                                    val isFlick = if (dragForward) vx < -220f else vx > 220f
+                                    // Always complete on a natural swipe (>13% width) OR a quick flick (>3%)
+                                    val shouldComplete = p > 0.13f || (isFlick && p > 0.03f)
                                     isAnimating = true
                                     scope.launch {
-                                        if (shouldComplete) {
-                                            onFlipStarted(isForwardCurl)
-                                            curlProgress.animateTo(
-                                                targetValue = 1f,
-                                                animationSpec = tween(
-                                                    durationMillis = ((1f - p) * 300f).toInt().coerceIn(130, 290),
-                                                    easing = FastOutSlowInEasing
+                                        try {
+                                            if (shouldComplete) {
+                                                latestOnFlipStarted(dragForward)
+                                                curlProgress.animateTo(
+                                                    targetValue = 1f,
+                                                    animationSpec = tween(
+                                                        durationMillis = ((1f - p) * 260f).toInt().coerceIn(110, 240),
+                                                        easing = FastOutSlowInEasing
+                                                    )
                                                 )
-                                            )
-                                            isAnimating = false
-                                            if (isForwardCurl) onFlipNextComplete() else onFlipPrevComplete()
-                                        } else {
-                                            curlProgress.animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = tween(
-                                                    durationMillis = (p * 240f).toInt().coerceIn(100, 220),
-                                                    easing = FastOutSlowInEasing
+                                                isAnimating = false
+                                                if (dragForward) latestOnFlipNext() else latestOnFlipPrev()
+                                            } else {
+                                                curlProgress.animateTo(
+                                                    targetValue = 0f,
+                                                    animationSpec = tween(
+                                                        durationMillis = (p * 190f).toInt().coerceIn(80, 170),
+                                                        easing = FastOutSlowInEasing
+                                                    )
                                                 )
-                                            )
+                                            }
+                                        } finally {
                                             isAnimating = false
                                         }
                                     }
                                 },
                                 onDragCancel = {
-                                    if (!isDragging) return@detectDragGestures
+                                    if (!activeDrag) return@detectDragGestures
+                                    activeDrag = false
                                     isDragging = false
-                                    scope.launch { curlProgress.animateTo(0f, tween(170)) }
+                                    scope.launch { curlProgress.animateTo(0f, tween(140)) }
                                 }
                             )
                         }
@@ -305,6 +342,13 @@ fun SpreadFlipBookCanvas(
     spreadKey: Any,
     modifier: Modifier = Modifier
 ) {
+    val latestCanGoNext by rememberUpdatedState(canGoNext)
+    val latestCanGoPrev by rememberUpdatedState(canGoPrev)
+    val latestOnFlipNext by rememberUpdatedState(onFlipNextComplete)
+    val latestOnFlipPrev by rememberUpdatedState(onFlipPrevComplete)
+    val latestOnFlipStarted by rememberUpdatedState(onFlipStarted)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTapCenter)
+
     val scope = rememberCoroutineScope()
     val turnProgress = remember(spreadKey) { Animatable(0f) }
     var isForwardTurn by remember(spreadKey) { mutableStateOf(true) }
@@ -313,19 +357,23 @@ fun SpreadFlipBookCanvas(
 
     fun animateSpreadTurn(forward: Boolean, durationMs: Int = 460) {
         if (isAnimating || isZoomMode) return
-        if (forward && !canGoNext) return
-        if (!forward && !canGoPrev) return
+        if (forward && !latestCanGoNext) return
+        if (!forward && !latestCanGoPrev) return
         isAnimating = true
         isForwardTurn = forward
-        onFlipStarted(forward)
+        latestOnFlipStarted(forward)
         scope.launch {
-            turnProgress.snapTo(0f)
-            turnProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
-            )
-            isAnimating = false
-            if (forward) onFlipNextComplete() else onFlipPrevComplete()
+            try {
+                turnProgress.snapTo(0f)
+                turnProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                )
+                isAnimating = false
+                if (forward) latestOnFlipNext() else latestOnFlipPrev()
+            } finally {
+                isAnimating = false
+            }
         }
     }
 
@@ -363,79 +411,106 @@ fun SpreadFlipBookCanvas(
                     }
                 } else {
                     Modifier
-                        .pointerInput(spreadKey, canGoNext, canGoPrev, isAnimating) {
+                        .pointerInput(spreadKey) {
                             detectTapGestures(
-                                onTap = { if (!isAnimating) onSingleTapCenter() },
+                                onTap = { if (!isAnimating) latestOnSingleTap() },
                                 onDoubleTap = { offset ->
-                                    if (!isAnimating && offset.x >= size.width * 0.72f && canGoNext) {
-                                        animateSpreadTurn(forward = true, durationMs = 420)
+                                    if (!isAnimating && offset.x >= size.width * 0.72f && latestCanGoNext) {
+                                        animateSpreadTurn(forward = true, durationMs = 360)
                                     }
                                 }
                             )
                         }
-                        .pointerInput(spreadKey, canGoNext, canGoPrev, isAnimating) {
+                        .pointerInput(spreadKey) {
+                            val velocityTracker = VelocityTracker()
                             var accumulatedDx = 0f
+                            var liveProgress = 0f
+                            var activeDrag = false
+                            var dragForward = true
                             detectDragGestures(
                                 onDragStart = {
-                                    if (isAnimating) return@detectDragGestures
+                                    if (isAnimating) {
+                                        activeDrag = false
+                                        return@detectDragGestures
+                                    }
+                                    velocityTracker.resetTracking()
                                     accumulatedDx = 0f
+                                    liveProgress = 0f
+                                    activeDrag = false
                                     isDragging = false
                                 },
                                 onDrag = { change, dragAmount ->
                                     if (isAnimating) return@detectDragGestures
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     accumulatedDx += dragAmount.x
-                                    val halfW = (size.width * 0.85f).coerceAtLeast(1f)
-                                    if (!isDragging && abs(accumulatedDx) > 8f) {
+                                    val halfW = (size.width * 0.78f).coerceAtLeast(1f)
+                                    if (!activeDrag && abs(accumulatedDx) > 4f) {
                                         val forward = accumulatedDx < 0f
-                                        if ((forward && canGoNext) || (!forward && canGoPrev)) {
+                                        if ((forward && latestCanGoNext) || (!forward && latestCanGoPrev)) {
+                                            dragForward = forward
                                             isForwardTurn = forward
+                                            activeDrag = true
                                             isDragging = true
                                         }
                                     }
-                                    if (isDragging) {
+                                    if (activeDrag) {
                                         change.consume()
-                                        val p = if (isForwardTurn) {
+                                        val p = if (dragForward) {
                                             (-accumulatedDx / halfW).coerceIn(0f, 1f)
                                         } else {
                                             (accumulatedDx / halfW).coerceIn(0f, 1f)
                                         }
-                                        scope.launch { turnProgress.snapTo(p) }
+                                        liveProgress = p
+                                        scope.launch {
+                                            if (!isAnimating) turnProgress.snapTo(p)
+                                        }
                                     }
                                 },
                                 onDragEnd = {
-                                    if (!isDragging || isAnimating) return@detectDragGestures
+                                    if (!activeDrag || isAnimating) {
+                                        activeDrag = false
+                                        isDragging = false
+                                        return@detectDragGestures
+                                    }
+                                    activeDrag = false
                                     isDragging = false
-                                    val p = turnProgress.value
-                                    val shouldComplete = p > 0.28f
+                                    val p = liveProgress
+                                    val vx = velocityTracker.calculateVelocity().x
+                                    val isFlick = if (dragForward) vx < -220f else vx > 220f
+                                    val shouldComplete = p > 0.14f || (isFlick && p > 0.03f)
                                     isAnimating = true
                                     scope.launch {
-                                        if (shouldComplete) {
-                                            onFlipStarted(isForwardTurn)
-                                            turnProgress.animateTo(
-                                                targetValue = 1f,
-                                                animationSpec = tween(
-                                                    durationMillis = ((1f - p) * 380f).toInt().coerceIn(150, 360),
-                                                    easing = FastOutSlowInEasing
+                                        try {
+                                            if (shouldComplete) {
+                                                latestOnFlipStarted(dragForward)
+                                                turnProgress.animateTo(
+                                                    targetValue = 1f,
+                                                    animationSpec = tween(
+                                                        durationMillis = ((1f - p) * 300f).toInt().coerceIn(120, 290),
+                                                        easing = FastOutSlowInEasing
+                                                    )
                                                 )
-                                            )
-                                            isAnimating = false
-                                            if (isForwardTurn) onFlipNextComplete() else onFlipPrevComplete()
-                                        } else {
-                                            turnProgress.animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = tween(
-                                                    durationMillis = (p * 260f).toInt().coerceIn(110, 240),
-                                                    easing = FastOutSlowInEasing
+                                                isAnimating = false
+                                                if (dragForward) latestOnFlipNext() else latestOnFlipPrev()
+                                            } else {
+                                                turnProgress.animateTo(
+                                                    targetValue = 0f,
+                                                    animationSpec = tween(
+                                                        durationMillis = (p * 200f).toInt().coerceIn(80, 180),
+                                                        easing = FastOutSlowInEasing
+                                                    )
                                                 )
-                                            )
+                                            }
+                                        } finally {
                                             isAnimating = false
                                         }
                                     }
                                 },
                                 onDragCancel = {
-                                    if (!isDragging) return@detectDragGestures
+                                    if (!activeDrag) return@detectDragGestures
+                                    activeDrag = false
                                     isDragging = false
-                                    scope.launch { turnProgress.animateTo(0f, tween(180)) }
+                                    scope.launch { turnProgress.animateTo(0f, tween(150)) }
                                 }
                             )
                         }

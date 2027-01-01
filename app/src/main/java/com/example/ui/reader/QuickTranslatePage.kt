@@ -3,12 +3,16 @@ package com.example.ui.reader
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,6 +66,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.pdf.HindiPdfTranslator
+import com.example.data.pdf.WordMeaningGroup
+import com.example.data.pdf.isSingleWordQuery
 import kotlinx.coroutines.delay
 
 /**
@@ -83,10 +90,14 @@ fun QuickTranslatePage(
     var englishToHindi by remember { mutableStateOf(true) }
     var translatedText by remember { mutableStateOf("") }
     var isTranslating by remember { mutableStateOf(false) }
+    var meaningGroups by remember { mutableStateOf<List<WordMeaningGroup>>(emptyList()) }
+    var isLoadingMeanings by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var retryToken by remember { mutableIntStateOf(0) }
     var copiedOutput by remember { mutableStateOf(false) }
     var copiedSource by remember { mutableStateOf(false) }
+
+    val isSingleWord = remember(sourceText) { isSingleWordQuery(sourceText) }
 
     BackHandler(onBack = onBack)
 
@@ -109,6 +120,8 @@ fun QuickTranslatePage(
         val trimmed = sourceText.trim()
         if (trimmed.isEmpty()) {
             translatedText = ""
+            meaningGroups = emptyList()
+            isLoadingMeanings = false
             errorMsg = null
             isTranslating = false
             return@LaunchedEffect
@@ -117,8 +130,11 @@ fun QuickTranslatePage(
             delay(320L)
         }
         isTranslating = true
+        meaningGroups = emptyList()
+        isLoadingMeanings = false
         errorMsg = null
         val result = translator.translateBidirectional(trimmed, englishToHindi)
+        val primary = result.getOrNull()
         result.onSuccess { hi ->
             translatedText = hi
             errorMsg = null
@@ -126,6 +142,13 @@ fun QuickTranslatePage(
             errorMsg = err.message ?: "Translation failed."
         }
         isTranslating = false
+
+        if (!primary.isNullOrBlank() && isSingleWordQuery(trimmed)) {
+            isLoadingMeanings = true
+            val alternates = translator.lookupAlternateMeanings(trimmed, primary, englishToHindi)
+            meaningGroups = alternates
+            isLoadingMeanings = false
+        }
     }
 
     fun copyToClipboard(label: String, text: String, isOutput: Boolean) {
@@ -233,117 +256,119 @@ fun QuickTranslatePage(
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        // Upper editable source text panel
+        // Unified Google Translate–style full-screen scroll:
+        //  - Scrolling the upper source area glides effortlessly without fighting the text field.
+        //  - Scrolling the lower Hindi output smoothly scrolls the whole screen down so the
+        //    translation fills the viewport while all text stays completely intact!
+        val pageScrollState = rememberScrollState()
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.44f)
-                .background(Color(0xFF1F222A))
-                .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 6.dp)
+                .weight(1f)
+                .verticalScroll(pageScrollState)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                verticalAlignment = Alignment.Top
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(top = 6.dp, end = 4.dp)
-                ) {
-                    if (sourceText.isEmpty()) {
-                        Text(
-                            text = if (englishToHindi) "Type or paste English text..." else "Hindi text type ya paste karein...",
-                            color = Color(0xFF80868B),
-                            fontSize = 21.sp,
-                            lineHeight = 29.sp
-                        )
-                    }
-                    BasicTextField(
-                        value = sourceText,
-                        onValueChange = { sourceText = it },
-                        textStyle = TextStyle(
-                            color = Color(0xFFE8EAED),
-                            fontSize = 21.sp,
-                            lineHeight = 29.sp,
-                            fontWeight = FontWeight.Normal
-                        ),
-                        cursorBrush = SolidColor(Color(0xFF8AB4F8)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 120.dp)
-                            .testTag("quick_translate_input_field")
-                    )
-                }
-
-                if (sourceText.isNotEmpty()) {
-                    IconButton(
-                        onClick = { sourceText = "" },
-                        modifier = Modifier.testTag("quick_translate_clear_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear text",
-                            tint = Color(0xFF9AA0A6),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(end = 8.dp),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (sourceText.isEmpty()) {
-                    IconButton(
-                        onClick = ::pasteFromClipboard,
-                        modifier = Modifier.testTag("quick_translate_paste_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = "Paste text",
-                            tint = Color(0xFFBDC1C6),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                } else {
-                    IconButton(
-                        onClick = { copyToClipboard("Source Text", sourceText, isOutput = false) },
-                        modifier = Modifier.testTag("quick_translate_copy_source_button")
-                    ) {
-                        Icon(
-                            imageVector = if (copiedSource) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy source text",
-                            tint = if (copiedSource) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(color = Color(0xFF343844), thickness = 1.dp)
-
-        // Lower translated output panel (matching Google Translate dark layout)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.56f)
-                .background(Color(0xFF181A20))
-                .padding(horizontal = 18.dp, vertical = 14.dp)
-        ) {
+            // Upper editable source text panel
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .background(Color(0xFF1F222A))
+                    .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 128.dp)
+                            .padding(top = 6.dp, end = 4.dp)
+                    ) {
+                        if (sourceText.isEmpty()) {
+                            Text(
+                                text = if (englishToHindi) "Type or paste English text..." else "Hindi text type ya paste karein...",
+                                color = Color(0xFF80868B),
+                                fontSize = 21.sp,
+                                lineHeight = 29.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = sourceText,
+                            onValueChange = { sourceText = it },
+                            textStyle = TextStyle(
+                                color = Color(0xFFE8EAED),
+                                fontSize = 21.sp,
+                                lineHeight = 29.sp,
+                                fontWeight = FontWeight.Normal
+                            ),
+                            cursorBrush = SolidColor(Color(0xFF8AB4F8)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 128.dp)
+                                .testTag("quick_translate_input_field")
+                        )
+                    }
+
+                    if (sourceText.isNotEmpty()) {
+                        IconButton(
+                            onClick = { sourceText = "" },
+                            modifier = Modifier.testTag("quick_translate_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear text",
+                                tint = Color(0xFF9AA0A6),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp, top = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (sourceText.isEmpty()) {
+                        IconButton(
+                            onClick = ::pasteFromClipboard,
+                            modifier = Modifier.testTag("quick_translate_paste_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = "Paste text",
+                                tint = Color(0xFFBDC1C6),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { copyToClipboard("Source Text", sourceText, isOutput = false) },
+                            modifier = Modifier.testTag("quick_translate_copy_source_button")
+                        ) {
+                            Icon(
+                                imageVector = if (copiedSource) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy source text",
+                                tint = if (copiedSource) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = Color(0xFF343844), thickness = 1.dp)
+
+            // Lower translated output panel (expands freely and scrolls the whole page smoothly!)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 260.dp)
+                    .background(Color(0xFF181A20))
+                    .padding(horizontal = 18.dp, vertical = 16.dp)
             ) {
                 when {
                     isTranslating && translatedText.isBlank() -> {
@@ -402,23 +427,29 @@ fun QuickTranslatePage(
                         }
                     }
                     translatedText.isNotBlank() -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (isTranslating) {
+                        if (isTranslating) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            ) {
                                 CircularProgressIndicator(
                                     color = Color(0xFF8AB4F8),
                                     strokeWidth = 2.dp,
-                                    modifier = Modifier
-                                        .size(14.dp)
-                                        .padding(end = 4.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Updating...",
+                                    color = Color(0xFF9AA0A6),
+                                    fontSize = 12.sp
+                                )
                             }
                         }
                         Text(
                             text = translatedText,
                             color = Color(0xFFF1F3F4),
-                            fontSize = 25.sp,
-                            lineHeight = 35.sp,
+                            fontSize = 24.sp,
+                            lineHeight = 34.sp,
                             fontWeight = FontWeight.Normal,
                             modifier = Modifier.testTag("quick_translate_output_text")
                         )
@@ -432,6 +463,46 @@ fun QuickTranslatePage(
                                 lineHeight = 23.sp
                             )
                         }
+
+                        if (isSingleWord && (isLoadingMeanings || meaningGroups.isNotEmpty())) {
+                            Spacer(modifier = Modifier.height(20.dp))
+                            WordAlternateMeaningsCard(
+                                word = sourceText.trim(),
+                                groups = meaningGroups,
+                                isLoading = isLoadingMeanings,
+                                onMeaningClick = { meaning ->
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Alternate Meaning", meaning))
+                                    Toast.makeText(context, "Copied: $meaning", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { copyToClipboard("Translated Text", translatedText, isOutput = true) },
+                                modifier = Modifier.testTag("quick_translate_copy_output_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedOutput) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy translated text",
+                                    tint = if (copiedOutput) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            if (copiedOutput) {
+                                Text(
+                                    text = "Copied!",
+                                    color = Color(0xFF4ADE80),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                     else -> {
                         Text(
@@ -442,33 +513,98 @@ fun QuickTranslatePage(
                         )
                     }
                 }
+                Spacer(modifier = Modifier.height(28.dp))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WordAlternateMeaningsCard(
+    word: String,
+    groups: List<WordMeaningGroup>,
+    isLoading: Boolean,
+    onMeaningClick: (String) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF1F222A),
+        border = BorderStroke(1.dp, Color(0xFF343844)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("quick_translate_other_meanings_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Other meanings of \"$word\"",
+                    color = Color(0xFF8AB4F8),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF8AB4F8),
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
 
-            if (translatedText.isNotBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = { copyToClipboard("Translated Text", translatedText, isOutput = true) },
-                        modifier = Modifier.testTag("quick_translate_copy_output_button")
-                    ) {
-                        Icon(
-                            imageVector = if (copiedOutput) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy translated text",
-                            tint = if (copiedOutput) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
-                            modifier = Modifier.size(22.dp)
-                        )
+            if (isLoading && groups.isEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Finding more meanings...",
+                    color = Color(0xFF9AA0A6),
+                    fontSize = 13.sp
+                )
+            } else {
+                groups.forEachIndexed { idx, group ->
+                    if (idx > 0) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(color = Color(0xFF2C303C), thickness = 1.dp)
                     }
-                    if (copiedOutput) {
-                        Text(
-                            text = "Copied!",
-                            color = Color(0xFF4ADE80),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = group.label,
+                        color = Color(0xFF9AA0A6),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        group.meanings.forEach { meaning ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF282C37),
+                                border = BorderStroke(1.dp, Color(0xFF3A4050)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onMeaningClick(meaning) }
+                                    .testTag("quick_translate_meaning_chip")
+                            ) {
+                                Text(
+                                    text = meaning,
+                                    color = Color(0xFFE8EAED),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }

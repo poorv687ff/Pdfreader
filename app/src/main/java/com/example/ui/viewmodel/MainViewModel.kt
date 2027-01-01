@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -55,6 +56,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     private val backupManager = BackupManager(application, pdfPageEngine)
     private val translationJobManager = TranslationJobManager.getInstance(application)
+    private val lastScreenPrefs = application.getSharedPreferences("flipshelf_last_screen", Context.MODE_PRIVATE)
+
+    private val initialSavedTab: MainTab = runCatching {
+        MainTab.valueOf(lastScreenPrefs.getString("last_tab", MainTab.MY_BOOKS.name) ?: MainTab.MY_BOOKS.name)
+    }.getOrDefault(MainTab.MY_BOOKS)
+    private val initialSavedFolderId: Long? = lastScreenPrefs.getLong("last_folder_id", -1L).takeIf { it > 0L }
+    private val initialSavedBookId: Long? = lastScreenPrefs.getLong("last_book_id", -1L).takeIf { it > 0L }
+    private val initialSavedBookPage: Int? = lastScreenPrefs.getInt("last_book_page", -1).takeIf { it > 0 }
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -109,17 +118,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyMap()
     )
 
-    private val _selectedTab = MutableStateFlow(MainTab.MY_BOOKS)
+    private val _selectedTab = MutableStateFlow(initialSavedTab)
     val selectedTab: StateFlow<MainTab> = _selectedTab.asStateFlow()
 
     private val _isDragModeEnabled = MutableStateFlow(false)
     val isDragModeEnabled: StateFlow<Boolean> = _isDragModeEnabled.asStateFlow()
 
-    private val _openedFolderId = MutableStateFlow<Long?>(null)
+    private val _openedFolderId = MutableStateFlow<Long?>(initialSavedFolderId)
     val openedFolderId: StateFlow<Long?> = _openedFolderId.asStateFlow()
 
-    private val _activeReaderBookId = MutableStateFlow<Long?>(null)
+    private val _activeReaderBookId = MutableStateFlow<Long?>(initialSavedBookId)
     val activeReaderBookId: StateFlow<Long?> = _activeReaderBookId.asStateFlow()
+
+    private val _restoredBookInitialPage = MutableStateFlow<Int?>(initialSavedBookPage)
+    val restoredBookInitialPage: StateFlow<Int?> = _restoredBookInitialPage.asStateFlow()
+
+    private val _isRestoringScreen = MutableStateFlow(initialSavedBookId != null || initialSavedFolderId != null)
+    val isRestoringScreen: StateFlow<Boolean> = _isRestoringScreen.asStateFlow()
 
     val activeReaderBook: StateFlow<PdfBookEntity?> = combine(
         allBooks,
@@ -169,6 +184,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private fun persistLastScreen(
+        tab: MainTab = _selectedTab.value,
+        folderId: Long? = _openedFolderId.value,
+        bookId: Long? = _activeReaderBookId.value,
+        bookPage: Int? = _restoredBookInitialPage.value,
+        sync: Boolean = false
+    ) {
+        val editor = lastScreenPrefs.edit()
+            .putString("last_tab", tab.name)
+            .putLong("last_folder_id", folderId ?: -1L)
+            .putLong("last_book_id", bookId ?: -1L)
+            .putInt("last_book_page", bookPage ?: -1)
+        if (sync) editor.commit() else editor.apply()
+    }
+
     init {
         viewModelScope.launch {
             // Ensure Dark Mode is turned ON by default (one-time migration; user can still switch to Light anytime).
@@ -185,6 +215,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsRepository.markStarterPdfsRemoved()
             }
         }
+        // Release the restoring gate as soon as Room emits the saved book/folder (or quickly falls back if deleted).
+        if (_isRestoringScreen.value) {
+            viewModelScope.launch {
+                val savedBooks = libraryRepository.getAllBooksOnce()
+                val savedFolders = libraryRepository.getAllFoldersOnce()
+                val targetBookId = _activeReaderBookId.value
+                val targetFolderId = _openedFolderId.value
+                if (targetFolderId != null && savedFolders.none { it.id == targetFolderId }) {
+                    _openedFolderId.value = null
+                    persistLastScreen(folderId = null)
+                }
+                if (targetBookId != null && savedBooks.none { it.id == targetBookId }) {
+                    _activeReaderBookId.value = null
+                    _restoredBookInitialPage.value = null
+                    persistLastScreen(bookId = null, bookPage = null)
+                }
+                _isRestoringScreen.value = false
+            }
+        }
         // Automatically resume any pending/interrupted background Hindi PDF translation jobs!
         translationJobManager.resumePendingIfAny()
     }
@@ -194,6 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isSelectingForTranslate.value = false
         }
         _selectedTab.value = tab
+        persistLastScreen(tab = tab)
     }
 
     fun startSelectPdfForTranslation() {
@@ -211,6 +261,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isSelectingForTranslate.value = false
         _openedFolderId.value = null
         _selectedTab.value = MainTab.TRANSLATE
+        persistLastScreen(tab = MainTab.TRANSLATE, folderId = null)
 
         val added = translationJobManager.enqueue(book)
         if (added) {
@@ -251,15 +302,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openFolder(folderId: Long) {
         _isDragModeEnabled.value = false
         _openedFolderId.value = folderId
+        persistLastScreen(folderId = folderId)
     }
 
     fun closeFolder() {
         _openedFolderId.value = null
+        persistLastScreen(folderId = null)
     }
 
     fun openReader(bookId: Long) {
         _isDragModeEnabled.value = false
+        val bookPage = allBooks.value.find { it.id == bookId }?.lastPage ?: 1
+        _restoredBookInitialPage.value = bookPage
         _activeReaderBookId.value = bookId
+        persistLastScreen(bookId = bookId, bookPage = bookPage, sync = true)
     }
 
     fun closeReader(lastPageToSave: Int? = null) {
@@ -270,9 +326,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _activeReaderBookId.value = null
+        _restoredBookInitialPage.value = null
+        persistLastScreen(bookId = null, bookPage = null, sync = true)
     }
 
-    fun saveReadingProgress(bookId: Long, page: Int) {
+    fun saveReadingProgress(bookId: Long, page: Int, flushSync: Boolean = false) {
+        if (_activeReaderBookId.value == bookId) {
+            _restoredBookInitialPage.value = page
+            persistLastScreen(bookId = bookId, bookPage = page, sync = flushSync)
+        }
         viewModelScope.launch {
             libraryRepository.saveReadingProgress(bookId, page)
         }

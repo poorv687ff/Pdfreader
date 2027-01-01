@@ -213,15 +213,36 @@ fun TextSelectionOverlay(
         else selectedBlocks.joinToString("\n") { it.text }
     }
 
+    fun computeAdaptiveParaGap(side: Int): Float {
+        val allOnSide = blocks.filter { it.side == side }
+            .sortedWith(compareBy({ it.topNorm }, { it.leftNorm }))
+        if (allOnSide.isEmpty()) return 0.015f
+        val heights = allOnSide.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
+        val medianH = heights[heights.size / 2]
+        val smallGaps = mutableListOf<Float>()
+        for (i in 1 until allOnSide.size) {
+            val gap = allOnSide[i].topNorm - allOnSide[i - 1].bottomNorm
+            if (gap >= -medianH * 0.4f && gap <= medianH * 1.4f) {
+                smallGaps.add(gap)
+            }
+        }
+        return if (smallGaps.size >= 3) {
+            smallGaps.sort()
+            val typicalGap = smallGaps[(smallGaps.size * 0.25f).toInt()]
+            max(typicalGap + medianH * 0.34f, typicalGap * 1.50f)
+                .coerceIn(medianH * 0.42f, medianH * 0.95f)
+        } else {
+            medianH * 0.68f
+        }
+    }
+
     fun formatSelectedAsParagraphs(): String {
         if (selectedBlocks.isEmpty()) return ""
         val paragraphs = mutableListOf<String>()
         val bySide = selectedBlocks.groupBy { it.side }
-        for ((_, sideLines) in bySide) {
+        for ((side, sideLines) in bySide) {
             val sorted = sideLines.sortedWith(compareBy({ it.topNorm }, { it.leftNorm }))
-            val heights = sorted.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
-            val medianH = heights[heights.size / 2]
-            val gapThreshold = medianH * 0.52f
+            val gapThreshold = computeAdaptiveParaGap(side)
 
             val current = mutableListOf(sorted.first())
             for (i in 1 until sorted.size) {
@@ -258,14 +279,12 @@ fun TextSelectionOverlay(
         translateErrorMsg = null
 
         scope.launch {
-            // Group contiguous selected lines on the same page side by paragraph vertical gap
+            // Group contiguous selected lines on the same page side by adaptive paragraph gap
             val groups = mutableListOf<List<PositionedBlock>>()
             val bySide = toTranslate.groupBy { it.side }
-            for ((_, sideLines) in bySide) {
+            for ((side, sideLines) in bySide) {
                 val sorted = sideLines.sortedWith(compareBy({ it.topNorm }, { it.leftNorm }))
-                val heights = sorted.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
-                val medianH = heights[heights.size / 2]
-                val paraGapThreshold = medianH * 0.52f
+                val paraGapThreshold = computeAdaptiveParaGap(side)
 
                 var current = mutableListOf(sorted.first())
                 for (i in 1 until sorted.size) {

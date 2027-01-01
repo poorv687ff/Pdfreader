@@ -76,6 +76,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.AppSettings
 import com.example.data.model.PdfBookEntity
 import com.example.data.model.ReadingType
@@ -104,14 +107,16 @@ fun PdfReaderScreen(
     pdfPageEngine: PdfPageEngine,
     soundPlayer: PageFlipSoundPlayer,
     onSaveAndExit: (lastPage: Int) -> Unit,
-    onSaveProgress: (lastPage: Int) -> Unit,
+    onSaveProgress: (lastPage: Int, flushSync: Boolean) -> Unit,
     onSaveBookmark: (page: Int?, x: Float, y: Float) -> Unit,
     onSoundToggle: (Boolean) -> Unit,
     onLandscapeToggle: (Boolean) -> Unit,
+    initialPageOverride: Int? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val totalPages = book.pageCount.coerceAtLeast(1)
     val isBookMode = settings.readingType == ReadingType.BOOK
 
@@ -120,7 +125,8 @@ fun PdfReaderScreen(
     }
 
     var currentPage by remember(book.id) {
-        mutableIntStateOf(book.lastPage.coerceIn(1, totalPages))
+        val start = initialPageOverride ?: book.lastPage
+        mutableIntStateOf(start.coerceIn(1, totalPages))
     }
 
     // Persisted single draggable bookmark state (only 1 active bookmark per PDF!)
@@ -251,10 +257,25 @@ fun PdfReaderScreen(
         onSaveAndExit(pageToSave.coerceIn(1, totalPages))
     }
 
-    DisposableEffect(book.id) {
+    // Persist every page change immediately so killing the app from Recents keeps the exact page!
+    LaunchedEffect(book.id, currentPage, bottomMostVisiblePage, isBookMode) {
+        val pageToSave = if (!isBookMode) bottomMostVisiblePage else currentPage
+        onSaveProgress(pageToSave.coerceIn(1, totalPages), false)
+    }
+
+    // Flush synchronously on ON_PAUSE / ON_STOP when user presses Home or opens Recents.
+    DisposableEffect(lifecycleOwner, book.id) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                val pageToSave = if (!isBookMode) bottomMostVisiblePage else currentPage
+                onSaveProgress(pageToSave.coerceIn(1, totalPages), true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             val pageToSave = if (!isBookMode) bottomMostVisiblePage else currentPage
-            onSaveProgress(pageToSave.coerceIn(1, totalPages))
+            onSaveProgress(pageToSave.coerceIn(1, totalPages), true)
         }
     }
 

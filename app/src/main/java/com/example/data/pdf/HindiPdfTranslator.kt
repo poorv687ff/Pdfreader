@@ -56,6 +56,24 @@ sealed interface TranslationCheckpointResult {
     data class Failed(val errorMessage: String, val completedPages: Int) : TranslationCheckpointResult
 }
 
+data class WordMeaningGroup(
+    val label: String,
+    val meanings: List<String>
+)
+
+fun cleanSingleWordInput(raw: String): String {
+    return raw.trim().trim('"', '\'', '“', '”', '‘', '’', '.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '।', '-', '—')
+}
+
+fun isSingleWordQuery(raw: String): Boolean {
+    val w = cleanSingleWordInput(raw)
+    if (w.length !in 2..28) return false
+    if (w.any { it.isWhitespace() }) return false
+    val letterCount = w.count { it.isLetter() }
+    if (letterCount < 2) return false
+    return w.all { it.isLetter() || it == '-' || it == '\'' || it in '\u0900'..'\u097F' }
+}
+
 /**
  * Offline Google Translate–style PDF translator powered by:
  *  - ML Kit Text Recognition (on-device layout & line detection)
@@ -165,13 +183,15 @@ class HindiPdfTranslator(private val context: Context) {
 
     /**
      * Bidirectional offline EN <-> HI text translator for the reader's dedicated Translate page.
-     * For EN -> HI, preserves story names/ranks/monsters and uses natural everyday Hindi.
+     * - Preserves single line breaks (`\n`) without inserting blank lines.
+     * - Preserves blank-line gaps (`\n\n`) only for true paragraph breaks.
+     * - For EN -> HI, preserves story names/ranks/monsters and uses natural everyday Hindi.
      */
     suspend fun translateBidirectional(
         source: String,
         englishToHindi: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
-        val cleaned = source.trim()
+        val cleaned = source.replace("\r\n", "\n").replace('\r', '\n').trim()
         if (cleaned.isEmpty()) return@withContext Result.success("")
         try {
             val activeTranslator = if (englishToHindi) translator else hiToEnTranslator
@@ -182,23 +202,34 @@ class HindiPdfTranslator(private val context: Context) {
                     .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
             }
 
-            if (englishToHindi) {
-                val paragraphs = cleaned.split(Regex("\n+")).filter { it.isNotBlank() }
-                val outParas = paragraphs.map { para ->
-                    translateParagraphAccurately(para)
+            // 1) Split on blank lines, then repair broken PDF/OCR splits where a sentence
+            //    clearly continues into the next block (e.g. "He\n\nsays and does...").
+            val rawParagraphs = cleaned.split(Regex("\\n\\s*\\n+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val paragraphs = mergeBrokenParagraphSplits(rawParagraphs)
+
+            // 2) Within each paragraph, keep true standalone short-line lists/dialogues separate
+            //    (joined by single "\n", NO blank line gap), while rejoining wrapped lines inside
+            //    a sentence so ML Kit ALWAYS sees the FULL sentence context (e.g. "money I put in that safe").
+            val outParas = paragraphs.map { para ->
+                val rawLines = para.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                val logicalChunks = groupWrappedLinesIntoFullSentences(rawLines)
+                if (englishToHindi) {
+                    logicalChunks.map { chunk ->
+                        translateParagraphAccurately(chunk)
+                    }.joinToString("\n")
+                } else {
+                    logicalChunks.map { chunk ->
+                        suspendCancellableCoroutine<String> { cont ->
+                            activeTranslator.translate(chunk)
+                                .addOnSuccessListener { t -> if (cont.isActive) cont.resume(t) }
+                                .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+                        }.trim()
+                    }.joinToString("\n")
                 }
-                Result.success(outParas.joinToString("\n\n"))
-            } else {
-                val paragraphs = cleaned.split(Regex("\n+")).filter { it.isNotBlank() }
-                val outParas = paragraphs.map { para ->
-                    suspendCancellableCoroutine<String> { cont ->
-                        activeTranslator.translate(para.trim())
-                            .addOnSuccessListener { t -> if (cont.isActive) cont.resume(t) }
-                            .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
-                    }.trim()
-                }
-                Result.success(outParas.joinToString("\n\n"))
             }
+            Result.success(outParas.joinToString("\n\n"))
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -210,6 +241,183 @@ class HindiPdfTranslator(private val context: Context) {
             }
             Result.failure(Exception(msg))
         }
+    }
+
+    /**
+     * Probes the on-device ML Kit translation model with compact grammatical frames so a
+     * single-word lookup displays alternate meanings grouped by part of speech (Verb, Noun,
+     * Adjective, Other) — 100% offline with zero hardcoded dictionaries.
+     */
+    suspend fun lookupAlternateMeanings(
+        rawWord: String,
+        primaryTranslation: String,
+        englishToHindi: Boolean
+    ): List<WordMeaningGroup> = withContext(Dispatchers.IO) {
+        val word = cleanSingleWordInput(rawWord)
+        if (!isSingleWordQuery(word)) return@withContext emptyList()
+
+        val activeTranslator = if (englishToHindi) translator else hiToEnTranslator
+        suspend fun rawTranslate(text: String): String = runCatching {
+            suspendCancellableCoroutine<String> { cont ->
+                activeTranslator.translate(text)
+                    .addOnSuccessListener { t -> if (cont.isActive) cont.resume(t) }
+                    .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+            }
+        }.getOrDefault("")
+
+        fun normalizeKey(s: String): String {
+            return s.lowercase()
+                .replace("़", "")
+                .replace(Regex("[।.,!?;:'\"“”‘’()\\[\\]{}\\s]+"), "")
+        }
+
+        val seenKeys = mutableSetOf<String>()
+        seenKeys.add(normalizeKey(word))
+        primaryTranslation.split(Regex("[,;/\\n]+")).forEach { part ->
+            val k = normalizeKey(part)
+            if (k.isNotEmpty()) seenKeys.add(k)
+        }
+        seenKeys.add(normalizeKey(primaryTranslation))
+
+        fun cleanCandidate(
+            raw: String,
+            kind: String,
+            isEnToHi: Boolean
+        ): String? {
+            var s = raw.trim()
+                .trim('"', '\'', '“', '”', '‘', '’', '.', ',', '!', '?', ';', ':', '।', '-', '—')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (s.isEmpty()) return null
+
+            if (isEnToHi) {
+                when (kind) {
+                    "Verb" -> {
+                        if (s.endsWith("ने के लिए")) s = s.removeSuffix("ने के लिए") + "ना"
+                        s = s.removeSuffix(" के लिए")
+                            .removeSuffix(" हेतु")
+                            .removeSuffix(" को")
+                            .removePrefix("कृपया ")
+                            .removePrefix("मत ")
+                            .trim()
+                    }
+                    "Noun" -> {
+                        s = s.removePrefix("एक ")
+                            .removePrefix("वह ")
+                            .removePrefix("उस ")
+                            .removePrefix("मेरा ")
+                            .removePrefix("मेरी ")
+                            .removePrefix("मेरे ")
+                            .trim()
+                    }
+                    "Adjective" -> {
+                        s = s.removePrefix("बहुत ")
+                            .removePrefix("अत्यधिक ")
+                            .removePrefix("काफी ")
+                            .removePrefix("काफ़ी ")
+                            .removePrefix("इतना ")
+                            .removePrefix("इतनी ")
+                            .removePrefix("इतने ")
+                            .trim()
+                    }
+                    "Other" -> {
+                        s = s.removeSuffix(" के लिए")
+                            .removeSuffix(" हेतु")
+                            .removeSuffix(" के अंदर")
+                            .removeSuffix(" में")
+                            .trim()
+                    }
+                }
+                s = HindiGlossaryAndStyle.restoreAndNaturalize(s, emptyMap())
+                    .trim('"', '\'', '.', ',', '!', '?', ';', ':', '।', '-', '—')
+                    .trim()
+                // Reject leaked untranslated English words or long phrases
+                if (s.isEmpty() || s.any { it in 'a'..'z' || it in 'A'..'Z' }) return null
+            } else {
+                when (kind) {
+                    "Verb" -> {
+                        s = s.lowercase()
+                            .removePrefix("to be ")
+                            .removePrefix("to become ")
+                            .removePrefix("to ")
+                            .trim()
+                    }
+                    "Noun" -> {
+                        s = s.lowercase()
+                            .removePrefix("a ")
+                            .removePrefix("an ")
+                            .removePrefix("the ")
+                            .removePrefix("my ")
+                            .trim()
+                    }
+                    "Adjective" -> {
+                        s = s.lowercase()
+                            .removePrefix("very ")
+                            .removePrefix("so ")
+                            .removePrefix("too ")
+                            .trim()
+                    }
+                    "Other" -> {
+                        s = s.lowercase()
+                            .removePrefix("this is a ")
+                            .removePrefix("this is an ")
+                            .removePrefix("this is ")
+                            .removePrefix("it is a ")
+                            .removePrefix("it is an ")
+                            .removePrefix("it is ")
+                            .removePrefix("that is a ")
+                            .removePrefix("that is ")
+                            .removePrefix("in the ")
+                            .removePrefix("in a ")
+                            .removePrefix("in ")
+                            .trim()
+                    }
+                }
+                if (s.isEmpty() || s.any { it in '\u0900'..'\u097F' }) return null
+            }
+
+            val wordCount = s.split(' ').count { it.isNotBlank() }
+            if (wordCount == 0 || wordCount > 3) return null
+            if (s.none { it.isLetter() }) return null
+            val key = normalizeKey(s)
+            if (key.isEmpty() || key in seenKeys) return null
+            seenKeys.add(key)
+            return s
+        }
+
+        val probes: List<Pair<String, List<String>>> = if (englishToHindi) {
+            val lw = word.lowercase()
+            val tw = lw.replaceFirstChar { it.uppercase() }
+            listOf(
+                "Verb" to listOf("to $lw", "don't $lw"),
+                "Noun" to listOf("a $lw", "the $lw", "my $lw", "that $lw"),
+                "Adjective" to listOf("very $lw", "so $lw"),
+                "Other" to listOf(tw, "in $lw", "for $lw")
+            )
+        } else {
+            listOf(
+                "Verb" to listOf("$word करना", "$word होना"),
+                "Noun" to listOf("एक $word", "मेरा $word"),
+                "Adjective" to listOf("बहुत $word"),
+                "Other" to listOf("यह $word है", "$word में")
+            )
+        }
+
+        val groups = mutableListOf<WordMeaningGroup>()
+        for ((label, templates) in probes) {
+            val found = mutableListOf<String>()
+            for (tpl in templates) {
+                val out = rawTranslate(tpl)
+                val cleaned = cleanCandidate(out, label, englishToHindi)
+                if (cleaned != null) {
+                    found.add(cleaned)
+                }
+            }
+            if (found.isNotEmpty()) {
+                groups.add(WordMeaningGroup(label = label, meanings = found))
+            }
+        }
+        groups
     }
 
     /**
@@ -620,6 +828,83 @@ class HindiPdfTranslator(private val context: Context) {
     }
 
     /**
+     * Merges adjacent paragraph blocks ONLY when the previous block clearly ended mid-sentence
+     * (no terminal punctuation, or trailing hanging pronoun/article/preposition) and the next
+     * block continues with a lowercase letter — fixing stray PDF/OCR blank lines like "He\n\nsays".
+     */
+    private fun mergeBrokenParagraphSplits(raw: List<String>): List<String> {
+        if (raw.size <= 1) return raw
+        val merged = mutableListOf(raw.first())
+        val danglingWordRx = Regex(
+            "\\b(the|a|an|in|on|at|to|of|for|with|from|into|by|as|that|this|these|those|he|she|they|we|i|it|you|my|your|his|her|our|their|and|but|or|so|because|if|when|while|who|which|had|have|has|was|were|is|are|be|been|will|would|could|should|can|did|do|does|not|very|quite|too)\\s*$",
+            RegexOption.IGNORE_CASE
+        )
+        for (i in 1 until raw.size) {
+            val prev = merged.last()
+            val next = raw[i]
+            val prevTrim = prev.trimEnd()
+            val nextFirst = next.firstOrNull() ?: '\u0000'
+            val prevEndsHardStop = prevTrim.endsWith('.') || prevTrim.endsWith('!') ||
+                prevTrim.endsWith('?') || prevTrim.endsWith('।') ||
+                prevTrim.endsWith('”') || prevTrim.endsWith('"')
+            val shouldJoin = nextFirst.isLowerCase() && (
+                !prevEndsHardStop ||
+                    danglingWordRx.containsMatchIn(prevTrim) ||
+                    prevTrim.endsWith(',') ||
+                    prevTrim.endsWith('-') ||
+                    prevTrim.endsWith('—')
+                )
+            if (shouldJoin) {
+                merged[merged.lastIndex] = if (prevTrim.endsWith("-")) {
+                    prevTrim.dropLast(1) + next
+                } else {
+                    "$prevTrim $next"
+                }
+            } else {
+                merged.add(next)
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Rejoins wrapped lines inside a single paragraph into full sentences before ML Kit runs,
+     * so words like "safe" stay inside "the money I put in that safe" instead of being isolated.
+     * Short standalone word lists (e.g. "Apple\nMango") remain on separate lines with single "\n".
+     */
+    private fun groupWrappedLinesIntoFullSentences(lines: List<String>): List<String> {
+        if (lines.size <= 1) return lines
+        val looksLikeWordList = lines.all { line ->
+            val words = line.split(Regex("\\s+")).count { it.isNotBlank() }
+            words in 1..2 && line.none { it in setOf('.', '!', '?', ',', ';', ':', '"', '“', '”') }
+        }
+        if (looksLikeWordList) return lines
+
+        val chunks = mutableListOf<String>()
+        val buf = StringBuilder(lines.first())
+        for (i in 1 until lines.size) {
+            val prev = buf.toString().trimEnd()
+            val next = lines[i]
+            val prevEndsQuoteSentence = (prev.endsWith(".\"") || prev.endsWith("!\"") || prev.endsWith("?\"") ||
+                prev.endsWith(".”") || prev.endsWith("!”") || prev.endsWith("?”"))
+            val nextStartsQuote = next.startsWith("\"") || next.startsWith("“")
+            // Keep separate dialogue lines separated by a single "\n", otherwise rejoin wrapped sentence lines!
+            if (prevEndsQuoteSentence && nextStartsQuote) {
+                chunks.add(prev)
+                buf.clear()
+                buf.append(next)
+            } else if (prev.endsWith("-") && next.firstOrNull()?.isLetter() == true) {
+                buf.deleteCharAt(buf.length - 1)
+                buf.append(next)
+            } else {
+                buf.append(' ').append(next)
+            }
+        }
+        if (buf.isNotEmpty()) chunks.add(buf.toString().trim())
+        return chunks
+    }
+
+    /**
      * Translates a paragraph sentence-by-sentence through ML Kit EN->HI so the offline neural
      * model never flips negations on long clauses or drops middle/leading sentences.
      */
@@ -844,12 +1129,62 @@ class HindiPdfTranslator(private val context: Context) {
     }
 
     private fun cleanEnglishForTranslation(raw: String): String {
-        return raw
+        var s = raw
             .replace(Regex("([A-Za-z])-\\s+([A-Za-z])"), "$1$2")
             .replace(Regex("[\\u2018\\u2019\\u02BC]"), "'")
             .replace(Regex("[\\u201C\\u201D]"), "\"")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+
+        // Fix OCR lowercase 'l' misread for pronoun 'I'
+        s = s.replace(Regex("(?<![A-Za-z])l'd(?![A-Za-z])"), "I'd")
+            .replace(Regex("(?<![A-Za-z])l'm(?![A-Za-z])"), "I'm")
+            .replace(Regex("(?<![A-Za-z])l'll(?![A-Za-z])"), "I'll")
+            .replace(Regex("(?<![A-Za-z])l've(?![A-Za-z])"), "I've")
+
+        // Restore missing spaces after punctuation / closing quotes so splitIntoSentences() works cleanly!
+        // Fixes "eye.\"Wiz", "story.I", "manatite!\"Manatite", "things.\"\"That", "right?\"Yes", "with...\"Bwa"
+        s = s.replace(Regex("([.!?])\"\"([A-Za-z])"), "$1\" \"$2")
+            .replace(Regex("([.!?][\"')\\]])([A-Za-z\"])"), "$1 $2")
+            .replace(Regex("([.!?])([A-Z][a-z]|\")"), "$1 $2")
+            .replace(Regex("([a-z0-9])([.!?])([A-Z])(?![A-Z])"), "$1$2 $3")
+            .replace(Regex("([,;:])([A-Za-z\"])"), "$1 $2")
+            .replace(Regex("(\\.{2,})([A-Za-z])"), "$1 $2")
+            .replace(Regex("([A-Za-z])(\\.{2,})([A-Za-z])"), "$1$2 $3")
+
+        // Split common glued PDF line-wrap word pairs safely (without touching real single words)
+        s = repairGluedWordPairs(s)
+
+        return s.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * Repairs missing spaces between words commonly glued together when copying/OCR-ing PDFs
+     * across line breaks (e.g. "Wasthere" -> "Was there", "Whathappened" -> "What happened",
+     * "Aquasaid" -> "Aqua said", "Hesays" -> "He says", "purestmanatite" -> "purest manatite").
+     */
+    private fun repairGluedWordPairs(input: String): String {
+        var s = input
+        val exactGluedRules: List<Pair<Regex, String>> = listOf(
+            // Glued character name + verb/word
+            Regex("\\b(Aqua|Wiz|Vanir|Kazuma|Megumin|Darkness|Chris|Eris|Zesta|Mitsurugi)(said|says|looked|sat|was|were|had|has|is|will|would|could|should|did|does|asked|told|laughed|smiled|screamed|shouted|turned|walked|ran|stopped|tried|held|grabbed)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            // Glued question/auxiliary/preposition + next word
+            Regex("\\b(Was)(there|that|this|it|he|she|we|they|not|just|really|only|so|very|a|the)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(What)(happened|was|were|is|are|did|do|does|about|kind|sort|the|a|if|else)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(He|She|We|They)(said|says|was|were|had|has|have|is|are|will|would|could|should|did|does|do|looked|walked|ran|went|came|took|made|gave|thought|knew|felt|saw|heard|told|asked|tried|started|stopped|kept)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(amount|money|thing|things|time|way|place|person|reason|curse|story|power|magic|value|demand)(that|which|have|has|had|was|were|is|are|will|would|could|should|can|did|from|with|into|for)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(was|were|is|are|am|been|be)(looking|trying|going|coming|saying|doing|making|taking|giving|getting|holding|sitting|standing|running|walking|waiting|watching|shining|thinking|feeling|talking|asking|telling|having|selling|buying|using|not|another|always|never|really|just|only|very|quite|still|even)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(of|in|on|at|to|for|with|from|by|as|into)(manatite|the|town|this|that|these|those|your|his|her|our|their|him|them|all|some|any|two|half|full)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(a)(consumable|town|big|small|good|bad|old|little|few|lot|bit|short|real|great|demon|devil|curse|second|minute|moment|question|story|man|woman|girl|boy|guy|lady|shop|store|safe)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(the)(only|other|same|first|last|next|best|worst|most|least|whole|entire|real|true|safe|store|shop|money|amount|market|value|crystal|crystals|curse|demon|devil|town|head|hand|hands|eye|eyes|door|room|table|air|way|end|start|time|world|life)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(that)(might|could|would|should|will|can|had|has|have|was|were|is|are|did|does|do|they|we|you|he|she|it|there|this|only|just|not|no)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(deadbeat)(shopkeep|shopkeeper|guy|man|lady|girl|boy|jerk)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(purest|biggest|smallest|best|worst|most|fullest|greatest|strongest|weakest)(manatite|magic|power|crystal|crystals|gold|money|form|kind|sort|part|thing)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(for)(a|an|the|being|me|you|him|her|us|them|this|that|once|all|now|some|any)\\b", RegexOption.IGNORE_CASE) to "$1 $2",
+            Regex("\\b(manatite)(crystal|crystals)\\b", RegexOption.IGNORE_CASE) to "$1 $2"
+        )
+        for ((rx, repl) in exactGluedRules) {
+            s = rx.replace(s, repl)
+        }
+        return s
     }
 
     private fun isLikelyFooterPageNumber(unit: ParagraphUnit, bmpH: Int): Boolean {
