@@ -16,11 +16,24 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.border
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import com.example.data.model.FolderEntity
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -114,7 +127,8 @@ fun ReaderFilterOverlay(
 fun Modifier.verticalGridScrollbar(
     gridState: LazyGridState,
     thumbColor: Color,
-    trackColor: Color
+    trackColor: Color,
+    widePill: Boolean = false
 ): Modifier {
     val showScrollbar by remember {
         derivedStateOf {
@@ -130,32 +144,297 @@ fun Modifier.verticalGridScrollbar(
             val visible = info.visibleItemsInfo.size.coerceAtLeast(1)
             val firstIdx = gridState.firstVisibleItemIndex
 
-            val padV = 12.dp.toPx()
-            val trackHeight = (size.height - padV * 2).coerceAtLeast(40f)
-            val barWidth = 5.dp.toPx()
-            val barX = size.width - barWidth - 3.dp.toPx()
+            val padV = 14.dp.toPx()
+            val trackHeight = (size.height - padV * 2).coerceAtLeast(48f)
+            val barWidth = if (widePill) 11.dp.toPx() else 5.dp.toPx()
+            val barX = size.width - barWidth - (if (widePill) 6.dp.toPx() else 3.dp.toPx())
 
             drawRoundRect(
-                color = trackColor.copy(alpha = 0.35f),
+                color = trackColor.copy(alpha = if (widePill) 0.50f else 0.35f),
                 topLeft = Offset(barX, padV),
                 size = Size(barWidth, trackHeight),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
             )
 
-            val thumbFraction = (visible.toFloat() / total.toFloat()).coerceIn(0.14f, 0.85f)
-            val thumbHeight = trackHeight * thumbFraction
+            val thumbFraction = (visible.toFloat() / total.toFloat()).coerceIn(0.12f, 0.80f)
+            val thumbHeight = (trackHeight * thumbFraction).coerceAtLeast(if (widePill) 42.dp.toPx() else 28.dp.toPx())
             val maxScrollItems = (total - visible).coerceAtLeast(1)
             val scrollFraction = (firstIdx.toFloat() / maxScrollItems.toFloat()).coerceIn(0f, 1f)
             val thumbTop = padV + (trackHeight - thumbHeight) * scrollFraction
 
             drawRoundRect(
-                color = thumbColor.copy(alpha = 0.78f),
+                color = thumbColor.copy(alpha = if (widePill) 0.94f else 0.78f),
                 topLeft = Offset(barX, thumbTop),
                 size = Size(barWidth, thumbHeight),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
             )
         }
     }
+}
+
+/**
+ * Floating pill multi-select action bar modeled after the user's screenshot:
+ * `[ X ]  [ Add to Folder / Move to My Shelf ]  [ Delete (N) ]`
+ * Animates smoothly with fade + slide up.
+ */
+@Composable
+fun MultiSelectActionBar(
+    visible: Boolean,
+    selectedCount: Int,
+    primaryLabel: String,
+    primaryIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClose: () -> Unit,
+    onPrimaryAction: () -> Unit,
+    onDeleteAction: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+        exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
+        modifier = modifier
+    ) {
+        Surface(
+            shape = RoundedCornerShape(30.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+            shadowElevation = 12.dp,
+            modifier = Modifier
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(30.dp))
+                .testTag("multi_select_action_bar")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Circular close (X) button
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClose)
+                        .testTag("multi_select_close_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Exit multi-select",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                // Wide primary action button ("Move to My Shelf" or "Add to Folder")
+                val hasSelection = selectedCount > 0
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = if (hasSelection) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable(enabled = hasSelection, onClick = onPrimaryAction)
+                        .testTag("multi_select_primary_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = primaryIcon,
+                            contentDescription = primaryLabel,
+                            tint = if (hasSelection) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = primaryLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (hasSelection) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Outlined red Delete (N) pill button
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .border(
+                            width = 1.dp,
+                            color = if (hasSelection) MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+                            else MaterialTheme.colorScheme.outlineVariant,
+                            shape = RoundedCornerShape(24.dp)
+                        )
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable(enabled = hasSelection, onClick = onDeleteAction)
+                        .testTag("multi_select_delete_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete selected PDFs",
+                            tint = if (hasSelection) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (selectedCount > 0) "Delete ($selectedCount)" else "Delete",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (hasSelection) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Slide-up bottom sheet letting the user pick a destination folder for all selected PDFs. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SelectFolderSheet(
+    folders: List<FolderEntity>,
+    folderCounts: Map<Long, Int>,
+    selectedCount: Int,
+    onSelectFolder: (FolderEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .navigationBarsPadding()
+        ) {
+            Text(
+                text = if (selectedCount == 1) "Add 1 PDF to Folder" else "Add $selectedCount PDFs to Folder",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (folders.isEmpty()) {
+                Text(
+                    text = "No folders yet. Tap Add Folder first to create one.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 20.dp)
+                )
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(folders, key = { it.id }) { folder ->
+                        val count = folderCounts[folder.id] ?: 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.6f))
+                                .clickable {
+                                    onSelectFolder(folder)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 16.dp)
+                                .testTag("select_folder_option_${folder.id}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (count == 1) "1 PDF" else "$count PDFs",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+}
+
+/** Confirmation popup before bulk-deleting selected PDFs. */
+@Composable
+fun ConfirmBulkDeleteDialog(
+    count: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+        },
+        title = { Text(if (count == 1) "Delete 1 PDF?" else "Delete $count PDFs?") },
+        text = { Text("These selected PDFs will be permanently deleted from your library.") },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier.testTag("confirm_bulk_delete_button")
+            ) {
+                Text("Confirm Delete")
+            }
+        }
+    )
 }
 
 /**

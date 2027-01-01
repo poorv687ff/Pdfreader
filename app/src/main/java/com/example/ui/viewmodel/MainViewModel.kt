@@ -12,6 +12,7 @@ import com.example.data.model.PdfBookEntity
 import com.example.data.model.ReadingType
 import com.example.data.model.ThemeMode
 import com.example.data.pdf.BackupManager
+import com.example.data.pdf.HindiPdfTranslator
 import com.example.data.pdf.PageFlipSoundPlayer
 import com.example.data.pdf.PdfPageEngine
 import com.example.data.repository.LibraryRepository
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 
 enum class MainTab {
     UPLOAD,
+    TRANSLATE,
     MY_BOOKS
 }
 
@@ -36,6 +38,16 @@ data class TransferProgressState(
     val title: String = "",
     val detail: String = "",
     val progress: Int = 0
+)
+
+data class TranslationProgressState(
+    val isActive: Boolean = false,
+    val sourceTitle: String = "",
+    val progress: Int = 0,
+    val etaSeconds: Int = 0,
+    val detail: String = "",
+    val lastCompletedTitle: String? = null,
+    val errorMessage: String? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -51,6 +63,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pdfPageEngine = pdfPageEngine
     )
     private val backupManager = BackupManager(application, pdfPageEngine)
+    private val hindiTranslator = HindiPdfTranslator(application)
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -157,6 +170,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _transferProgress = MutableStateFlow(TransferProgressState())
     val transferProgress: StateFlow<TransferProgressState> = _transferProgress.asStateFlow()
 
+    private val _isSelectingForTranslate = MutableStateFlow(false)
+    val isSelectingForTranslate: StateFlow<Boolean> = _isSelectingForTranslate.asStateFlow()
+
+    private val _translationProgress = MutableStateFlow(TranslationProgressState())
+    val translationProgress: StateFlow<TranslationProgressState> = _translationProgress.asStateFlow()
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
@@ -179,7 +198,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
+        if (tab != MainTab.MY_BOOKS) {
+            _isSelectingForTranslate.value = false
+        }
         _selectedTab.value = tab
+    }
+
+    fun startSelectPdfForTranslation() {
+        _isDragModeEnabled.value = false
+        _openedFolderId.value = null
+        _isSelectingForTranslate.value = true
+        _selectedTab.value = MainTab.MY_BOOKS
+    }
+
+    fun cancelSelectForTranslation() {
+        _isSelectingForTranslate.value = false
+    }
+
+    fun translateBookToHindi(book: PdfBookEntity) {
+        _isSelectingForTranslate.value = false
+        _openedFolderId.value = null
+        _selectedTab.value = MainTab.TRANSLATE
+
+        if (_translationProgress.value.isActive) return
+
+        viewModelScope.launch {
+            val initialEta = ((book.pageCount * 450L) / 1000L).toInt().coerceAtLeast(1)
+            _translationProgress.value = TranslationProgressState(
+                isActive = true,
+                sourceTitle = book.title,
+                progress = 2,
+                etaSeconds = initialEta,
+                detail = "Preparing \"${book.title}\"..."
+            )
+
+            val result = hindiTranslator.translateBookToHindi(
+                sourceBook = book,
+                pdfPageEngine = pdfPageEngine
+            ) { pct, eta, detail ->
+                _translationProgress.value = TranslationProgressState(
+                    isActive = true,
+                    sourceTitle = book.title,
+                    progress = pct,
+                    etaSeconds = eta,
+                    detail = detail
+                )
+            }
+
+            val created = result.getOrNull()
+            if (created != null) {
+                libraryRepository.insertTranslatedBook(created)
+                _translationProgress.value = TranslationProgressState(
+                    isActive = false,
+                    lastCompletedTitle = created.title
+                )
+                _messages.tryEmit("Added \"${created.title}\" to My Books")
+            } else {
+                val errMsg = result.exceptionOrNull()?.message ?: "Translation failed."
+                _translationProgress.value = TranslationProgressState(
+                    isActive = false,
+                    errorMessage = errMsg
+                )
+                _messages.tryEmit(errMsg)
+            }
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -310,6 +392,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteBooks(bookIds: List<Long>) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch {
+            libraryRepository.deleteBooks(bookIds)
+            _messages.tryEmit(if (bookIds.size == 1) "1 PDF deleted" else "${bookIds.size} PDFs deleted")
+        }
+    }
+
     fun moveBookToFolder(bookId: Long, folderId: Long?, folderName: String? = null) {
         viewModelScope.launch {
             libraryRepository.moveBookToFolder(bookId, folderId)
@@ -322,10 +412,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun moveBooksToFolder(bookIds: List<Long>, folderId: Long?, folderName: String? = null) {
+        if (bookIds.isEmpty()) return
+        viewModelScope.launch {
+            libraryRepository.moveBooksToFolder(bookIds, folderId)
+            val count = bookIds.size
+            val msg = if (folderId == null) {
+                if (count == 1) "Moved 1 PDF to My Shelf" else "Moved $count PDFs to My Shelf"
+            } else {
+                if (count == 1) "Added 1 PDF to ${folderName ?: "folder"}"
+                else "Added $count PDFs to ${folderName ?: "folder"}"
+            }
+            _messages.tryEmit(msg)
+        }
+    }
+
     fun saveFolderOrder(orderedBookIds: List<Long>) {
         viewModelScope.launch {
             libraryRepository.reorderBooks(orderedBookIds)
             _messages.tryEmit("Order saved")
+        }
+    }
+
+    fun saveUnfiledOrder(orderedBookIds: List<Long>) {
+        viewModelScope.launch {
+            libraryRepository.reorderBooks(orderedBookIds)
         }
     }
 

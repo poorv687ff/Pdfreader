@@ -58,8 +58,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.ThemeMode
 import com.example.ui.reader.PdfReaderScreen
 import com.example.ui.screens.FolderDetailScreen
+import com.example.ui.screens.MonochromeTranslateIcon
 import com.example.ui.screens.MyBooksScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TranslateScreen
 import com.example.ui.screens.UploadScreen
 import com.example.ui.theme.FlipShelfTheme
 import com.example.ui.viewmodel.MainTab
@@ -91,6 +93,8 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     val folderCounts by viewModel.folderCounts.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val isDragModeEnabled by viewModel.isDragModeEnabled.collectAsStateWithLifecycle()
+    val isSelectingForTranslate by viewModel.isSelectingForTranslate.collectAsStateWithLifecycle()
+    val translationProgress by viewModel.translationProgress.collectAsStateWithLifecycle()
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val openedFolder by viewModel.openedFolder.collectAsStateWithLifecycle()
     val openedFolderBooks by viewModel.openedFolderBooks.collectAsStateWithLifecycle()
@@ -198,6 +202,25 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 modifier = Modifier.testTag("nav_upload_pdf")
                             )
                             NavigationBarItem(
+                                selected = selectedTab == MainTab.TRANSLATE,
+                                onClick = { viewModel.selectTab(MainTab.TRANSLATE) },
+                                icon = {
+                                    Icon(
+                                        imageVector = MonochromeTranslateIcon,
+                                        contentDescription = "Translate to Hindi"
+                                    )
+                                },
+                                label = { Text("Translate") },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag("nav_translate")
+                            )
+                            NavigationBarItem(
                                 selected = selectedTab == MainTab.MY_BOOKS,
                                 onClick = { viewModel.selectTab(MainTab.MY_BOOKS) },
                                 icon = {
@@ -231,13 +254,16 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                         FolderDetailScreen(
                             folder = folder,
                             books = openedFolderBooks,
+                            isSelectingForTranslate = isSelectingForTranslate,
                             getCoverPath = viewModel::getCoverFilePath,
                             onBack = viewModel::closeFolder,
-                            onDeleteFolder = { viewModel.tryDeleteFolder(folder.id, closeIfDeleted = true) },
                             onOpenBook = viewModel::openReader,
+                            onSelectForTranslate = viewModel::translateBookToHindi,
                             onRenameBook = viewModel::renameBook,
                             onDeleteBook = viewModel::deleteBook,
+                            onDeleteBooks = viewModel::deleteBooks,
                             onMoveBookOut = { bookId -> viewModel.moveBookToFolder(bookId, null) },
+                            onMoveBooksOut = { ids -> viewModel.moveBooksToFolder(ids, null) },
                             onSaveOrder = viewModel::saveFolderOrder
                         )
                     } else when (selectedTab) {
@@ -260,6 +286,13 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                             )
                         }
 
+                        MainTab.TRANSLATE -> {
+                            TranslateScreen(
+                                progressState = translationProgress,
+                                onSelectPdfClick = viewModel::startSelectPdfForTranslation
+                            )
+                        }
+
                         MainTab.MY_BOOKS -> {
                             MyBooksScreen(
                                 folders = folders,
@@ -267,6 +300,7 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 folderCounts = folderCounts,
                                 searchQuery = searchQuery,
                                 isDragModeEnabled = isDragModeEnabled,
+                                isSelectingForTranslate = isSelectingForTranslate,
                                 getCoverPath = viewModel::getCoverFilePath,
                                 onSearchChange = viewModel::updateSearchQuery,
                                 onToggleDragMode = viewModel::toggleDragMode,
@@ -275,11 +309,18 @@ fun FlipShelfApp(viewModel: MainViewModel) {
                                 onDeleteFolder = { id -> viewModel.tryDeleteFolder(id) },
                                 onOpenFolder = viewModel::openFolder,
                                 onOpenBook = viewModel::openReader,
+                                onSelectForTranslate = viewModel::translateBookToHindi,
+                                onCancelSelectTranslate = viewModel::cancelSelectForTranslation,
                                 onRenameBook = viewModel::renameBook,
                                 onDeleteBook = viewModel::deleteBook,
+                                onDeleteBooks = viewModel::deleteBooks,
                                 onMoveBookToFolder = { bookId, folderId, folderName ->
                                     viewModel.moveBookToFolder(bookId, folderId, folderName)
                                 },
+                                onMoveBooksToFolder = { ids, folderId, folderName ->
+                                    viewModel.moveBooksToFolder(ids, folderId, folderName)
+                                },
+                                onSaveUnfiledOrder = viewModel::saveUnfiledOrder,
                                 onOpenSettings = viewModel::openSettings
                             )
                         }

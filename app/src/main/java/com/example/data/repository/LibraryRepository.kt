@@ -115,6 +115,17 @@ class LibraryRepository(
         pdfBookDao.moveBookToFolder(bookId, folderId, nextOrder)
     }
 
+    suspend fun moveBooksToFolder(bookIds: List<Long>, folderId: Long?) = withContext(Dispatchers.IO) {
+        var nextOrder = if (folderId == null) {
+            pdfBookDao.getMaxOrderUnfiled() + 1
+        } else {
+            pdfBookDao.getMaxOrderInFolder(folderId) + 1
+        }
+        bookIds.forEach { id ->
+            pdfBookDao.moveBookToFolder(id, folderId, nextOrder++)
+        }
+    }
+
     suspend fun reorderBooks(orderedIds: List<Long>) {
         pdfBookDao.updateBooksOrder(orderedIds)
     }
@@ -140,6 +151,18 @@ class LibraryRepository(
             book.coverFileName?.let { pdfPageEngine.getCoverFile(it).delete() }
         }
         pdfBookDao.deleteBookById(bookId)
+    }
+
+    suspend fun deleteBooks(bookIds: List<Long>) = withContext(Dispatchers.IO) {
+        bookIds.forEach { id ->
+            val book = pdfBookDao.getBookById(id)
+            if (book != null) {
+                pdfPageEngine.evictFileCache(book.fileName)
+                pdfPageEngine.getPdfFile(book.fileName).delete()
+                book.coverFileName?.let { pdfPageEngine.getCoverFile(it).delete() }
+            }
+            pdfBookDao.deleteBookById(id)
+        }
     }
 
     suspend fun restoreFromBackup(folders: List<FolderEntity>, books: List<PdfBookEntity>) {

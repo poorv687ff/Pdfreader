@@ -17,8 +17,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -66,15 +70,21 @@ fun rememberCoverBitmap(coverPath: String?): ImageBitmap? {
  * - Optional tiny bookmark indicator if user saved a bookmark inside this PDF
  * - Title + either 3-dot action icon OR big `=` drag handle in Folder Reorder mode!
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PdfCard(
     book: PdfBookEntity,
     coverPath: String?,
     isBeingDragged: Boolean = false,
+    isDropPlaceholder: Boolean = false,
     showDragHint: Boolean = false,
+    isSelectForTranslate: Boolean = false,
+    isMultiSelectMode: Boolean = false,
+    isSelected: Boolean = false,
     reorderHandleModifier: Modifier? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onMenuClick: () -> Unit
 ) {
     val coverBitmap = rememberCoverBitmap(coverPath)
@@ -84,16 +94,39 @@ fun PdfCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .alpha(if (isBeingDragged) 0.25f else 1f)
+            .alpha(
+                when {
+                    isDropPlaceholder -> 0.42f
+                    isBeingDragged -> 0.25f
+                    else -> 1f
+                }
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .border(
-                width = if (showDragHint || isReorder) 1.5.dp else 1.dp,
-                color = if (showDragHint || isReorder) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                else MaterialTheme.colorScheme.outlineVariant,
+                width = when {
+                    isDropPlaceholder -> 2.5.dp
+                    isMultiSelectMode && isSelected -> 2.5.dp
+                    isMultiSelectMode -> 1.5.dp
+                    isSelectForTranslate -> 2.dp
+                    showDragHint || isReorder -> 1.5.dp
+                    else -> 1.dp
+                },
+                color = when {
+                    isDropPlaceholder -> MaterialTheme.colorScheme.primary
+                    isMultiSelectMode && isSelected -> MaterialTheme.colorScheme.primary
+                    isMultiSelectMode -> MaterialTheme.colorScheme.outline
+                    isSelectForTranslate -> MaterialTheme.colorScheme.primary
+                    showDragHint || isReorder -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                    else -> MaterialTheme.colorScheme.outlineVariant
+                },
                 shape = RoundedCornerShape(16.dp)
             )
-            .clickable(enabled = !showDragHint && !isReorder, onClick = onClick)
+            .combinedClickable(
+                enabled = !showDragHint && !isReorder && !isDropPlaceholder,
+                onClick = onClick,
+                onLongClick = if (!isMultiSelectMode && onLongClick != null) onLongClick else null
+            )
             .testTag("pdf_card_${book.id}")
     ) {
         // Cover frame
@@ -133,7 +166,35 @@ fun PdfCard(
                 }
             }
 
-            if (book.bookmarkPage != null) {
+            if (isMultiSelectMode) {
+                // Multi-select circle at TOP-LEFT of every PDF cover (filled with ✓ when selected!)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSelected) MaterialTheme.colorScheme.primary
+                            else Color.Black.copy(alpha = 0.42f)
+                        )
+                        .border(
+                            width = 2.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else Color.White,
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else if (book.bookmarkPage != null) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
@@ -211,6 +272,21 @@ fun PdfCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
+            } else if (isSelectForTranslate) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp)
+                ) {
+                    Text(
+                        text = "Tap to Translate",
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
 
@@ -261,12 +337,14 @@ fun PdfCard(
             } else {
                 IconButton(
                     onClick = onMenuClick,
+                    enabled = !isMultiSelectMode && !isDropPlaceholder,
                     modifier = Modifier.testTag("pdf_menu_${book.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
                         contentDescription = "Book options",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (isMultiSelectMode) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp)
                     )
                 }
