@@ -3,6 +3,7 @@ package com.example.ui.reader
 import android.app.SearchManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -917,8 +918,10 @@ fun TextSelectionOverlay(
 }
 
 /**
- * Opens Google Translate app (or Google App as fallback — never Chrome!) pre-filled
- * with English -> Hindi and [rawText].
+ * Opens Google Translate app pre-filled with English -> Hindi and [rawText].
+ * If standalone Google Translate app is not installed, copies [rawText] to the clipboard
+ * and opens the exact inline "english to hindi translate" widget inside the Google App
+ * (never Chrome and never a broken long-query search results page!).
  */
 private fun openInGoogleTranslate(context: Context, rawText: String) {
     val text = rawText.trim()
@@ -942,8 +945,20 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
         .appendQueryParameter("q", text)
         .build()
 
-    // 1. Official Google Translate app deep links (explicit English -> Hindi!)
-    val deepLinkIntents = listOf(
+    // 1. Official standalone Google Translate app (explicit English -> Hindi pre-filled!)
+    val googleTranslateAppIntents = listOf(
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            component = ComponentName(
+                "com.google.android.apps.translate",
+                "com.google.android.apps.translate.TranslateActivity"
+            )
+            putExtra(Intent.EXTRA_TEXT, text)
+            putExtra("key_text_input", text)
+            putExtra("key_language_from", "en")
+            putExtra("key_language_to", "hi")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
         Intent(Intent.ACTION_VIEW, translateUri).apply {
             setPackage("com.google.android.apps.translate")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -952,7 +967,6 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
             setPackage("com.google.android.apps.translate")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         },
-        // 2. Official Google Translate ACTION_PROCESS_TEXT (direct text handoff into the app)
         Intent(Intent.ACTION_PROCESS_TEXT).apply {
             type = "text/plain"
             setPackage("com.google.android.apps.translate")
@@ -960,7 +974,6 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
             putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         },
-        // 3. Official Google Translate ACTION_SEND (universal share into Google Translate app)
         Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             setPackage("com.google.android.apps.translate")
@@ -969,22 +982,28 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
         }
     )
 
-    for (intent in deepLinkIntents) {
+    for (intent in googleTranslateAppIntents) {
         if (runCatching { context.startActivity(intent) }.isSuccess) return
     }
 
-    // 4. Fallback to Google App (NOT Chrome!) using ACTION_WEB_SEARCH / google.com/search
+    // Always copy text before opening the Google App inline translator widget, because Google Search's
+    // inline box cannot be pre-filled via URL and long queries open a different search results page.
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("Selected PDF Text", text))
+
+    // 2. Open the exact inline English -> Hindi translator card inside the Google App (NOT Chrome!)
+    val inlineWidgetQuery = "english to hindi translate"
     val googleSearchUri = Uri.Builder()
         .scheme("https")
         .authority("www.google.com")
         .path("/search")
-        .appendQueryParameter("q", "translate english to hindi: $text")
+        .appendQueryParameter("q", inlineWidgetQuery)
         .build()
 
     val googleAppIntents = listOf(
         Intent(Intent.ACTION_WEB_SEARCH).apply {
             setPackage("com.google.android.googlequicksearchbox")
-            putExtra(SearchManager.QUERY, "translate english to hindi: $text")
+            putExtra(SearchManager.QUERY, inlineWidgetQuery)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         },
         Intent(Intent.ACTION_VIEW, googleSearchUri).apply {
@@ -994,11 +1013,11 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
     )
 
     for (intent in googleAppIntents) {
-        if (runCatching { context.startActivity(intent) }.isSuccess) return
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            Toast.makeText(context, "Text copied — paste in Enter text", Toast.LENGTH_LONG).show()
+            return
+        }
     }
 
-    // 5. Neither Google Translate nor Google App available: copy to clipboard (do NOT launch Chrome)
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText("Selected PDF Text", text))
-    Toast.makeText(context, "Google Translate app not found — text copied!", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, "Text copied — install Google Translate app for 1-tap auto-fill", Toast.LENGTH_LONG).show()
 }
