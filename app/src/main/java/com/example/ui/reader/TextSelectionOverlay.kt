@@ -1,5 +1,6 @@
 package com.example.ui.reader
 
+import android.app.SearchManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -266,6 +267,9 @@ fun TextSelectionOverlay(
     mode: TextSelectionMode = TextSelectionMode.PENCIL,
     translatedPatches: List<TranslatedPagePatch> = emptyList(),
     onTranslatedPatchesChange: (List<TranslatedPagePatch>) -> Unit = {},
+    zoomScale: Float = 1f,
+    panOffset: Offset = Offset.Zero,
+    isZoomMode: Boolean = false,
     onDoneForTranslate: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -426,6 +430,8 @@ fun TextSelectionOverlay(
         val text = formatSelectedAsParagraphs()
         if (text.isBlank()) return
         openInGoogleTranslate(context, text)
+        // Close text selection so returning to PeroFlip lands on the clean PDF page.
+        onClose()
     }
 
     fun translateSelectedInPlace() {
@@ -559,10 +565,17 @@ fun TextSelectionOverlay(
 
         // Translated Hindi text is rendered by TranslatedPatchesOverlay underneath this layer
         // in PdfReaderScreen so it persists across Zoom (magnifying glass), Scrubber, Sound, etc.
-        // Interactive selection hit canvas & highlights
+        // Interactive selection hit canvas & highlights (aligned pixel-for-pixel with Zoom/Pan!)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
+                .graphicsLayer {
+                    scaleX = if (isZoomMode) zoomScale else 1f
+                    scaleY = if (isZoomMode) zoomScale else 1f
+                    translationX = if (isZoomMode) panOffset.x else 0f
+                    translationY = if (isZoomMode) panOffset.y else 0f
+                }
                 .pointerInput(blockRects) {
                     detectTapGestures(
                         onTap = { pt ->
@@ -876,54 +889,24 @@ fun TextSelectionOverlay(
                                 .testTag("text_select_google_translate_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                     contentDescription = "Open selected text in Google Translate (English to Hindi)",
                                     tint = if (canOpenTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "Google Translate",
                                     color = if (canOpenTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                    fontSize = 12.5.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     softWrap = false
                                 )
-                            }
-                        }
-
-                        if (selectedRange != null) {
-                            Surface(
-                                shape = RoundedCornerShape(18.dp),
-                                color = Color.Transparent,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable {
-                                        // Keep Pencil mode ON and preserve translated Hindi patches!
-                                        rangeStart = null
-                                        rangeEnd = null
-                                    }
-                                    .testTag("text_select_clear_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Clear",
-                                        color = Color(0xFF93C5FD),
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
                             }
                         }
                     }
@@ -934,8 +917,8 @@ fun TextSelectionOverlay(
 }
 
 /**
- * Opens Google Translate pre-filled with English -> Hindi and [rawText].
- * Uses the Google Translate app deep link first, then ACTION_PROCESS_TEXT, then browser URL.
+ * Opens Google Translate app (or Google App as fallback — never Chrome!) pre-filled
+ * with English -> Hindi and [rawText].
  */
 private fun openInGoogleTranslate(context: Context, rawText: String) {
     val text = rawText.trim()
@@ -950,31 +933,72 @@ private fun openInGoogleTranslate(context: Context, rawText: String) {
         .appendQueryParameter("op", "translate")
         .build()
 
-    // 1. Official Google Translate app deep link (opens directly with English -> Hindi pre-filled)
-    val appDeepLink = Intent(Intent.ACTION_VIEW, translateUri).apply {
-        setPackage("com.google.android.apps.translate")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    if (runCatching { context.startActivity(appDeepLink) }.isSuccess) return
+    val translateMobileUri = Uri.Builder()
+        .scheme("https")
+        .authority("translate.google.com")
+        .path("/m/translate")
+        .appendQueryParameter("sl", "en")
+        .appendQueryParameter("tl", "hi")
+        .appendQueryParameter("q", text)
+        .build()
 
-    // 2. Fallback to Google Translate ACTION_PROCESS_TEXT (handles very long text cleanly)
-    val processTextIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
-        type = "text/plain"
-        setPackage("com.google.android.apps.translate")
-        putExtra(Intent.EXTRA_PROCESS_TEXT, text)
-        putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    if (runCatching { context.startActivity(processTextIntent) }.isSuccess) return
+    // 1. Official Google Translate app deep links (explicit English -> Hindi!)
+    val deepLinkIntents = listOf(
+        Intent(Intent.ACTION_VIEW, translateUri).apply {
+            setPackage("com.google.android.apps.translate")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        Intent(Intent.ACTION_VIEW, translateMobileUri).apply {
+            setPackage("com.google.android.apps.translate")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        // 2. Official Google Translate ACTION_PROCESS_TEXT (direct text handoff into the app)
+        Intent(Intent.ACTION_PROCESS_TEXT).apply {
+            type = "text/plain"
+            setPackage("com.google.android.apps.translate")
+            putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+            putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        // 3. Official Google Translate ACTION_SEND (universal share into Google Translate app)
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            setPackage("com.google.android.apps.translate")
+            putExtra(Intent.EXTRA_TEXT, text)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    )
 
-    // 3. Fallback to Google Translate web page in default browser
-    val browserIntent = Intent(Intent.ACTION_VIEW, translateUri).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    for (intent in deepLinkIntents) {
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
     }
-    if (runCatching { context.startActivity(browserIntent) }.isSuccess) return
 
-    // 4. Last-resort fallback: copy text to clipboard
+    // 4. Fallback to Google App (NOT Chrome!) using ACTION_WEB_SEARCH / google.com/search
+    val googleSearchUri = Uri.Builder()
+        .scheme("https")
+        .authority("www.google.com")
+        .path("/search")
+        .appendQueryParameter("q", "translate english to hindi: $text")
+        .build()
+
+    val googleAppIntents = listOf(
+        Intent(Intent.ACTION_WEB_SEARCH).apply {
+            setPackage("com.google.android.googlequicksearchbox")
+            putExtra(SearchManager.QUERY, "translate english to hindi: $text")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        Intent(Intent.ACTION_VIEW, googleSearchUri).apply {
+            setPackage("com.google.android.googlequicksearchbox")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    )
+
+    for (intent in googleAppIntents) {
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
+    }
+
+    // 5. Neither Google Translate nor Google App available: copy to clipboard (do NOT launch Chrome)
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("Selected PDF Text", text))
-    Toast.makeText(context, "Google Translate not found — text copied!", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, "Google Translate app not found — text copied!", Toast.LENGTH_SHORT).show()
 }

@@ -715,6 +715,9 @@ fun PdfReaderScreen(
                                 if (updated.isEmpty()) translatedPatchesByKey.remove(pKey)
                                 else translatedPatchesByKey[pKey] = updated
                             },
+                            zoomScale = zoomScale,
+                            panOffset = panOffset,
+                            isZoomMode = isZoomMode,
                             onDoneForTranslate = { selected ->
                                 isTranslateSelectMode = false
                                 quickTranslateSourceText = selected
@@ -818,17 +821,10 @@ fun PdfReaderScreen(
                             if (isTextSelectMode || hasPatches) {
                                 translatedPatchesByKey.remove(pKey)
                                 isTextSelectMode = false
-                                if (hasPatches && isZoomMode) {
-                                    isZoomMode = false
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                }
                             } else {
+                                // Preserve active magnifying glass zoom & pan so user can tap zoomed lines!
                                 isTextSelectMode = true
                                 isTranslateSelectMode = false
-                                isZoomMode = false
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
                                 showScrubber = false
                             }
                         }
@@ -842,10 +838,8 @@ fun PdfReaderScreen(
                         onClick = {
                             isTranslateSelectMode = !isTranslateSelectMode
                             if (isTranslateSelectMode) {
+                                // Preserve active magnifying glass zoom & pan so user can tap zoomed lines!
                                 isTextSelectMode = false
-                                isZoomMode = false
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
                                 showScrubber = false
                             }
                         }
@@ -973,6 +967,9 @@ fun PdfReaderScreen(
                                     if (updated.isEmpty()) translatedPatchesByKey.remove(lsKey)
                                     else translatedPatchesByKey[lsKey] = updated
                                 },
+                                zoomScale = zoomScale,
+                                panOffset = panOffset,
+                                isZoomMode = isZoomMode,
                                 onDoneForTranslate = { selected ->
                                     isTranslateSelectMode = false
                                     quickTranslateSourceText = selected
@@ -1059,10 +1056,8 @@ fun PdfReaderScreen(
                             onClick = {
                                 isTranslateSelectMode = !isTranslateSelectMode
                                 if (isTranslateSelectMode) {
+                                    // Preserve active magnifying glass zoom & pan so user can tap zoomed lines!
                                     isTextSelectMode = false
-                                    isZoomMode = false
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
                                     showScrubber = false
                                 }
                             }
@@ -1080,17 +1075,10 @@ fun PdfReaderScreen(
                                 if (isTextSelectMode || hasPatches) {
                                     translatedPatchesByKey.remove(lsKey)
                                     isTextSelectMode = false
-                                    if (hasPatches && isZoomMode) {
-                                        isZoomMode = false
-                                        zoomScale = 1f
-                                        panOffset = Offset.Zero
-                                    }
                                 } else {
+                                    // Preserve active magnifying glass zoom & pan so user can tap zoomed lines!
                                     isTextSelectMode = true
                                     isTranslateSelectMode = false
-                                    isZoomMode = false
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
                                     showScrubber = false
                                 }
                             }

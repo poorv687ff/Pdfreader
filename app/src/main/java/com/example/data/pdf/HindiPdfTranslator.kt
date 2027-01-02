@@ -184,13 +184,11 @@ class HindiPdfTranslator(private val context: Context) {
                 }
             }
             val cloudErr = cloudResult.exceptionOrNull()
-            if (cloudErr != null && GeminiHindiTranslator.isConfigurationOrAuthError(cloudErr)) {
-                Log.e(TAG, "Cloud AI batch auth/config error: ${cloudErr.message}", cloudErr)
-                return@withContext Result.failure(
-                    Exception("Cloud AI: ${GeminiHindiTranslator.summarizeFailureReason(cloudErr)}")
-                )
-            }
-            Log.w(TAG, "Cloud AI batch unavailable; falling back to offline ML Kit", cloudErr)
+            Log.w(
+                TAG,
+                "Cloud AI batch unavailable (${GeminiHindiTranslator.summarizeFailureReason(cloudErr)}); falling back to offline ML Kit",
+                cloudErr
+            )
         }
         try {
             ensureModelReady()
@@ -595,6 +593,7 @@ class HindiPdfTranslator(private val context: Context) {
 
             val sessionStartMs = System.currentTimeMillis()
             var sessionPagesDone = 0
+            var cloudFallbackReasonForJob: String? = null
 
             for (pageNum in 1..totalPages) {
                 if (shouldStop()) {
@@ -613,7 +612,12 @@ class HindiPdfTranslator(private val context: Context) {
                 val remainingPages = (totalPages - completedPages).coerceAtLeast(1)
                 val etaSec = ((remainingPages * avgPerPageMs) / 1000f).toInt().coerceAtLeast(1)
                 val pct = (4 + ((completedPages.toFloat() / totalPages.toFloat()) * 90f)).toInt().coerceIn(4, 94)
-                onProgress(completedPages, pct, etaSec, "Translating page $pageNum of $totalPages...")
+                val progressLabel = if (cloudFallbackReasonForJob != null) {
+                    "Offline ($cloudFallbackReasonForJob) • page $pageNum of $totalPages..."
+                } else {
+                    "Translating page $pageNum of $totalPages..."
+                }
+                onProgress(completedPages, pct, etaSec, progressLabel)
 
                 val (pageWPt, pageHPt) = pdfPageEngine.getPageDimensionsPt(sourceFileName, pageNum)
                 val pageBitmap = pdfPageEngine.renderPageForOcr(
@@ -624,15 +628,19 @@ class HindiPdfTranslator(private val context: Context) {
 
                 val bitmapToSave: Bitmap = if (pageBitmap != null) {
                     try {
-                        renderTranslatedPageInPlace(pageBitmap)
+                        renderTranslatedPageInPlace(
+                            bitmap = pageBitmap,
+                            tryCloudAi = onlineNow && cloudFallbackReasonForJob == null,
+                            onCloudFallback = { reason ->
+                                if (cloudFallbackReasonForJob == null) {
+                                    cloudFallbackReasonForJob = reason
+                                }
+                            }
+                        )
                     } catch (ce: CancellationException) {
                         if (!pageBitmap.isRecycled) pageBitmap.recycle()
                         throw ce
                     } catch (e: Exception) {
-                        if (GeminiHindiTranslator.isConfigurationOrAuthError(e)) {
-                            if (!pageBitmap.isRecycled) pageBitmap.recycle()
-                            throw e
-                        }
                         Log.w(TAG, "Page $pageNum translation failed; keeping original page", e)
                     }
                     pageBitmap
@@ -787,7 +795,11 @@ class HindiPdfTranslator(private val context: Context) {
      *  - Protects character names, ranks, and monsters via [HindiGlossaryAndStyle]
      *  - Converts stiff textbook Hindi into natural everyday conversational Hindi
      */
-    private suspend fun renderTranslatedPageInPlace(bitmap: Bitmap) {
+    private suspend fun renderTranslatedPageInPlace(
+        bitmap: Bitmap,
+        tryCloudAi: Boolean = true,
+        onCloudFallback: (String) -> Unit = {}
+    ) {
         val visionText = recognizePage(bitmap)
         if (visionText.textBlocks.isEmpty()) return
 
@@ -824,18 +836,20 @@ class HindiPdfTranslator(private val context: Context) {
         }
 
         // Prefer coherent batch Cloud AI translation for the whole page when online;
-        // fall back seamlessly to offline ML Kit when offline or on transient network drop.
+        // fall back seamlessly to offline ML Kit (with protected names) when offline or
+        // when App Check / auth rejects an ephemeral Release APK signing certificate.
         val sourceList = styledList.map { it.unit.text }
-        val translatedTexts: List<String> = if (isOnline()) {
+        val translatedTexts: List<String> = if (tryCloudAi && isOnline()) {
             val cloudBatch = GeminiHindiTranslator.translateBatchEnToHi(sourceList)
             if (cloudBatch.isSuccess) {
-                cloudBatch.getOrThrow()
+                cloudBatch.getOrThrow().map { HindiGlossaryAndStyle.restoreProtectedNamesOnly(it) }
             } else {
                 val err = cloudBatch.exceptionOrNull()
+                val reason = GeminiHindiTranslator.summarizeFailureReason(err)
+                Log.w(TAG, "Cloud AI page batch failed ($reason); falling back to offline ML Kit", err)
                 if (err != null && GeminiHindiTranslator.isConfigurationOrAuthError(err)) {
-                    throw err
+                    onCloudFallback(reason)
                 }
-                Log.w(TAG, "Cloud AI page batch failed; falling back to offline ML Kit", err)
                 ensureModelReady()
                 sourceList.map { translateParagraphAccurately(it) }
             }
