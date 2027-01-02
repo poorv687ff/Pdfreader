@@ -2,7 +2,6 @@ package com.example.data.cloud
 
 import android.content.Context
 import android.util.Log
-import com.example.R
 import com.example.data.model.AppSettings
 import com.example.data.model.PdfBookEntity
 import com.google.firebase.auth.FirebaseAuth
@@ -27,7 +26,13 @@ class CloudSyncRepository(
     private val appContext = context.applicationContext
 
     private val databaseId: String? = runCatching {
-        appContext.getString(R.string.firestore_database_id).trim().takeIf { it.isNotEmpty() }
+        val resId = appContext.resources.getIdentifier(
+            "firestore_database_id",
+            "string",
+            appContext.packageName
+        )
+        if (resId == 0) null
+        else appContext.getString(resId).trim().takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     private val firestore: FirebaseFirestore? by lazy {

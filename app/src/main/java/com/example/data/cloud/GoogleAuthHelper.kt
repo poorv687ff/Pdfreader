@@ -32,7 +32,6 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -48,6 +47,7 @@ import java.security.SecureRandom
 import java.util.Base64
 
 private const val AUTH_TAG = "Auth"
+private const val DEFAULT_WEB_CLIENT_ID_RES = "default_web_client_id"
 
 fun Context?.findActivity(): Activity? {
     var current = this
@@ -66,7 +66,13 @@ private fun generateNonce(): String {
 
 private fun resolveWebClientId(context: Context): String? {
     return runCatching {
-        context.getString(R.string.default_web_client_id).trim().takeIf { it.isNotEmpty() }
+        val resId = context.resources.getIdentifier(
+            DEFAULT_WEB_CLIENT_ID_RES,
+            "string",
+            context.packageName
+        )
+        if (resId == 0) null
+        else context.getString(resId).trim().takeIf { it.isNotEmpty() }
     }.getOrNull()
 }
 
