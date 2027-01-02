@@ -46,12 +46,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -78,11 +80,172 @@ enum class TextSelectionMode {
 }
 
 /**
+ * Normalized in-place translated Hindi patch tied to a page or spread.
+ * Hoisted into [PdfReaderScreen] so toggling Zoom (magnifying glass), Scrubber,
+ * Sound, or Bookmark never wipes translated text — it only reverts on Save or Pencil.
+ */
+data class TranslatedPagePatch(
+    val blockIndices: Set<Int>,
+    val side: Int, // 0 = left/single, 1 = right
+    val boundsLeftNorm: Float,
+    val boundsTopNorm: Float,
+    val boundsRightNorm: Float,
+    val boundsBottomNorm: Float,
+    val lineNormRects: List<RectF>,
+    val medianLineHeightNorm: Float,
+    val hindiText: String,
+    val bgColorInt: Int,
+    val fgColorInt: Int,
+    val isBold: Boolean
+)
+
+/**
+ * Read-only overlay that paints [TranslatedPagePatch] items over the PDF canvas.
+ * Matches [FlipBookCanvas] / [SpreadFlipBookCanvas] zoom & pan transform pixel-for-pixel.
+ */
+@Composable
+fun TranslatedPatchesOverlay(
+    patches: List<TranslatedPagePatch>,
+    leftBitmap: Bitmap?,
+    rightBitmap: Bitmap?,
+    isSpread: Boolean,
+    zoomScale: Float = 1f,
+    panOffset: Offset = Offset.Zero,
+    isZoomMode: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    if (patches.isEmpty()) return
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .clipToBounds()
+    ) {
+        val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+        val (leftPageRect, rightPageRect) = remember(leftBitmap, rightBitmap, isSpread, canvasW, canvasH) {
+            computeOverlayPageRects(leftBitmap, rightBitmap, isSpread, canvasW, canvasH)
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = if (isZoomMode) zoomScale else 1f
+                    scaleY = if (isZoomMode) zoomScale else 1f
+                    translationX = if (isZoomMode) panOffset.x else 0f
+                    translationY = if (isZoomMode) panOffset.y else 0f
+                }
+        ) {
+            val nativeCanvas = drawContext.canvas.nativeCanvas
+            val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+            patches.forEach { patch ->
+                val target = if (!isSpread || patch.side == 0) leftPageRect else rightPageRect
+                val medianLineHPx = (patch.medianLineHeightNorm * target.height).coerceAtLeast(10f)
+
+                // Erase original English lines cleanly using the sampled background color
+                erasePaint.color = patch.bgColorInt
+                patch.lineNormRects.forEach { lr ->
+                    val padX = (medianLineHPx * 0.22f).coerceIn(2f, 8f)
+                    val padY = (medianLineHPx * 0.16f).coerceIn(2f, 6f)
+                    val rect = RectF(
+                        (target.left + lr.left * target.width - padX).coerceAtLeast(target.left),
+                        (target.top + lr.top * target.height - padY).coerceAtLeast(target.top),
+                        (target.left + lr.right * target.width + padX).coerceAtMost(target.right),
+                        (target.top + lr.bottom * target.height + padY).coerceAtMost(target.bottom)
+                    )
+                    nativeCanvas.drawRoundRect(rect, 4f, 4f, erasePaint)
+                }
+
+                // Draw translated Hindi text starting at the exact original (left, top) coordinate
+                val startX = (target.left + patch.boundsLeftNorm * target.width)
+                    .coerceIn(target.left, (target.right - 24f).coerceAtLeast(target.left))
+                val startY = (target.top + patch.boundsTopNorm * target.height)
+                    .coerceIn(target.top, (target.bottom - 14f).coerceAtLeast(target.top))
+
+                val origWidth = (patch.boundsRightNorm - patch.boundsLeftNorm) * target.width
+                val allowedWidth = origWidth
+                    .coerceAtLeast(target.width * 0.24f)
+                    .coerceAtMost((target.right - startX - 4f).coerceAtLeast(24f))
+                    .toInt()
+                    .coerceAtLeast(24)
+
+                val origHeight = ((patch.boundsBottomNorm - patch.boundsTopNorm) * target.height)
+                    .coerceAtLeast(medianLineHPx)
+                val maxAllowedHeight = (origHeight * 1.12f)
+                    .coerceAtMost((target.bottom - startY - 4f).coerceAtLeast(origHeight))
+
+                var textSize = (medianLineHPx * 0.86f).coerceIn(12f, 88f)
+                val minSize = max(textSize * 0.58f, 10f)
+
+                val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = patch.fgColorInt
+                    typeface = if (patch.isBold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    this.textSize = textSize
+                }
+
+                var layout = StaticLayout.Builder
+                    .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(0f, 1.08f)
+                    .setIncludePad(false)
+                    .build()
+
+                while (layout.height > maxAllowedHeight && textSize > minSize) {
+                    textSize = (textSize * 0.92f).coerceAtLeast(minSize)
+                    textPaint.textSize = textSize
+                    layout = StaticLayout.Builder
+                        .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(0f, 1.08f)
+                        .setIncludePad(false)
+                        .build()
+                    if (textSize == minSize) break
+                }
+
+                nativeCanvas.save()
+                nativeCanvas.translate(startX, startY)
+                layout.draw(nativeCanvas)
+                nativeCanvas.restore()
+            }
+        }
+    }
+}
+
+private fun computeOverlayPageRects(
+    leftBitmap: Bitmap?,
+    rightBitmap: Bitmap?,
+    isSpread: Boolean,
+    canvasW: Float,
+    canvasH: Float
+): Pair<Rect, Rect> {
+    return if (!isSpread) {
+        val single = computePageFitRect(leftBitmap ?: rightBitmap, canvasW, canvasH)
+        single to single
+    } else {
+        val refBmp = rightBitmap ?: leftBitmap
+        val pageAspect = if (refBmp != null && refBmp.height > 0) {
+            refBmp.width.toFloat() / refBmp.height.toFloat()
+        } else 0.707f
+        val halfW = canvasW / 2f
+        val fittedH = min(canvasH, halfW / pageAspect)
+        val fittedW = fittedH * pageAspect
+        val bookLeft = (canvasW - fittedW * 2f) / 2f
+        val bookTop = (canvasH - fittedH) / 2f
+        val spineX = bookLeft + fittedW
+        Rect(bookLeft, bookTop, spineX, bookTop + fittedH) to
+            Rect(spineX, bookTop, spineX + fittedW, bookTop + fittedH)
+    }
+}
+
+/**
  * Interactive text selector overlay for single pages or open-book spreads.
  *
  * - In [TextSelectionMode.PENCIL]: Copy copies text & exits Pencil mode; Translate replaces
- *   the selected English lines in-place with Hindi and hides the toolbar/selection while keeping
- *   Pencil mode ON (so turning Pencil OFF restores original English).
+ *   the selected English lines in-place with Hindi via [onTranslatedPatchesChange] and hides
+ *   the toolbar/selection while keeping the translated Hindi cleanly visible across Zoom/Scrubber.
  * - In [TextSelectionMode.TRANSLATE_PAGE]: Shows Done & Cancel buttons; tapping Done opens
  *   the dedicated full-screen Translate page with the selected text.
  */
@@ -98,6 +261,8 @@ fun TextSelectionOverlay(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     mode: TextSelectionMode = TextSelectionMode.PENCIL,
+    translatedPatches: List<TranslatedPagePatch> = emptyList(),
+    onTranslatedPatchesChange: (List<TranslatedPagePatch>) -> Unit = {},
     onDoneForTranslate: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -114,29 +279,11 @@ fun TextSelectionOverlay(
         val rightNorm: Float
     )
 
-    data class TranslatedPatch(
-        val blockIndices: Set<Int>,
-        val side: Int,
-        val boundsLeftNorm: Float,
-        val boundsTopNorm: Float,
-        val boundsRightNorm: Float,
-        val boundsBottomNorm: Float,
-        val lineNormRects: List<RectF>,
-        val medianLineHeightNorm: Float,
-        val hindiText: String,
-        val bgColorInt: Int,
-        val fgColorInt: Int,
-        val isBold: Boolean
-    )
-
     var isLoading by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf(true) }
     var isTranslating by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf(false) }
     var errorMsg by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<String?>(null) }
     var translateErrorMsg by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<String?>(null) }
     var blocks by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<List<PositionedBlock>>(emptyList()) }
-    var translatedPatches by remember(fileName, leftPage, rightPage, isSpread) {
-        mutableStateOf<List<TranslatedPatch>>(emptyList())
-    }
 
     var rangeStart by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<Int?>(null) }
     var rangeEnd by remember(fileName, leftPage, rightPage, isSpread) { mutableStateOf<Int?>(null) }
@@ -320,7 +467,7 @@ fun TextSelectionOverlay(
                         val gHeights = grp.map { (it.bottomNorm - it.topNorm).coerceAtLeast(0.008f) }.sorted()
                         val gMedianH = gHeights[gHeights.size / 2]
 
-                        TranslatedPatch(
+                        TranslatedPagePatch(
                             blockIndices = grp.map { it.globalIndex }.toSet(),
                             side = side,
                             boundsLeftNorm = grp.minOf { it.leftNorm },
@@ -338,9 +485,10 @@ fun TextSelectionOverlay(
                 }
 
                 val replacedIndices = newPatches.flatMap { it.blockIndices }.toSet()
-                translatedPatches = translatedPatches.filter { existing ->
+                val updated = translatedPatches.filter { existing ->
                     existing.blockIndices.none { it in replacedIndices }
                 } + newPatches
+                onTranslatedPatchesChange(updated)
                 // Hide selection highlight & floating toolbar while keeping Pencil mode ON
                 // so the translated Hindi text stays cleanly on the page.
                 if (newPatches.isNotEmpty()) {
@@ -368,23 +516,7 @@ fun TextSelectionOverlay(
         val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
         val (leftPageRect, rightPageRect) = remember(leftBitmap, rightBitmap, isSpread, canvasW, canvasH) {
-            if (!isSpread) {
-                val single = computePageFitRect(leftBitmap ?: rightBitmap, canvasW, canvasH)
-                single to single
-            } else {
-                val refBmp = rightBitmap ?: leftBitmap
-                val pageAspect = if (refBmp != null && refBmp.height > 0) {
-                    refBmp.width.toFloat() / refBmp.height.toFloat()
-                } else 0.707f
-                val halfW = canvasW / 2f
-                val fittedH = min(canvasH, halfW / pageAspect)
-                val fittedW = fittedH * pageAspect
-                val bookLeft = (canvasW - fittedW * 2f) / 2f
-                val bookTop = (canvasH - fittedH) / 2f
-                val spineX = bookLeft + fittedW
-                Rect(bookLeft, bookTop, spineX, bookTop + fittedH) to
-                    Rect(spineX, bookTop, spineX + fittedW, bookTop + fittedH)
-            }
+            computeOverlayPageRects(leftBitmap, rightBitmap, isSpread, canvasW, canvasH)
         }
 
         val blockRects: List<Pair<PositionedBlock, Rect>> = remember(
@@ -416,86 +548,9 @@ fun TextSelectionOverlay(
             }?.first?.globalIndex
         }
 
-        // Layer 1: In-place translated Hindi text drawn directly over the original English lines.
-        // Remains visible even after tapping Clear (only cleared when Pencil mode is turned OFF).
-        if (translatedPatches.isNotEmpty()) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val nativeCanvas = drawContext.canvas.nativeCanvas
-                val erasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-
-                translatedPatches.forEach { patch ->
-                    val target = if (!isSpread || patch.side == 0) leftPageRect else rightPageRect
-                    val medianLineHPx = (patch.medianLineHeightNorm * target.height).coerceAtLeast(10f)
-
-                    // Erase original English lines cleanly using the sampled background color
-                    erasePaint.color = patch.bgColorInt
-                    patch.lineNormRects.forEach { lr ->
-                        val padX = (medianLineHPx * 0.22f).coerceIn(2f, 8f)
-                        val padY = (medianLineHPx * 0.16f).coerceIn(2f, 6f)
-                        val rect = RectF(
-                            (target.left + lr.left * target.width - padX).coerceAtLeast(target.left),
-                            (target.top + lr.top * target.height - padY).coerceAtLeast(target.top),
-                            (target.left + lr.right * target.width + padX).coerceAtMost(target.right),
-                            (target.top + lr.bottom * target.height + padY).coerceAtMost(target.bottom)
-                        )
-                        nativeCanvas.drawRoundRect(rect, 4f, 4f, erasePaint)
-                    }
-
-                    // Draw translated Hindi text starting at the exact original (left, top) coordinate
-                    val startX = (target.left + patch.boundsLeftNorm * target.width)
-                        .coerceIn(target.left, (target.right - 24f).coerceAtLeast(target.left))
-                    val startY = (target.top + patch.boundsTopNorm * target.height)
-                        .coerceIn(target.top, (target.bottom - 14f).coerceAtLeast(target.top))
-
-                    val origWidth = (patch.boundsRightNorm - patch.boundsLeftNorm) * target.width
-                    val allowedWidth = origWidth
-                        .coerceAtLeast(target.width * 0.24f)
-                        .coerceAtMost((target.right - startX - 4f).coerceAtLeast(24f))
-                        .toInt()
-                        .coerceAtLeast(24)
-
-                    val origHeight = ((patch.boundsBottomNorm - patch.boundsTopNorm) * target.height)
-                        .coerceAtLeast(medianLineHPx)
-                    val maxAllowedHeight = (origHeight * 1.12f)
-                        .coerceAtMost((target.bottom - startY - 4f).coerceAtLeast(origHeight))
-
-                    var textSize = (medianLineHPx * 0.86f).coerceIn(12f, 88f)
-                    val minSize = max(textSize * 0.58f, 10f)
-
-                    val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = patch.fgColorInt
-                        typeface = if (patch.isBold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                        this.textSize = textSize
-                    }
-
-                    var layout = StaticLayout.Builder
-                        .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
-                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                        .setLineSpacing(0f, 1.08f)
-                        .setIncludePad(false)
-                        .build()
-
-                    while (layout.height > maxAllowedHeight && textSize > minSize) {
-                        textSize = (textSize * 0.92f).coerceAtLeast(minSize)
-                        textPaint.textSize = textSize
-                        layout = StaticLayout.Builder
-                            .obtain(patch.hindiText, 0, patch.hindiText.length, textPaint, allowedWidth)
-                            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                            .setLineSpacing(0f, 1.08f)
-                            .setIncludePad(false)
-                            .build()
-                        if (textSize == minSize) break
-                    }
-
-                    nativeCanvas.save()
-                    nativeCanvas.translate(startX, startY)
-                    layout.draw(nativeCanvas)
-                    nativeCanvas.restore()
-                }
-            }
-        }
-
-        // Layer 2: Interactive selection hit canvas & highlights
+        // Translated Hindi text is rendered by TranslatedPatchesOverlay underneath this layer
+        // in PdfReaderScreen so it persists across Zoom (magnifying glass), Scrubber, Sound, etc.
+        // Interactive selection hit canvas & highlights
         Canvas(
             modifier = Modifier
                 .fillMaxSize()

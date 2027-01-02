@@ -16,7 +16,8 @@ object HindiGlossaryAndStyle {
     private data class GlossaryEntry(
         val canonical: String,
         val englishPattern: Regex,
-        val hindiFallbacks: List<Regex> = emptyList()
+        val hindiFallbacks: List<Regex> = emptyList(),
+        val preserveInMask: Boolean = true
     )
 
     // Sorted longest-first so multi-word names like "Emperor Zel" and "Devil King" match before shorter parts.
@@ -53,19 +54,19 @@ object HindiGlossaryAndStyle {
             listOf("आर्क[\\s-]*प्रीस्ट", "आर्च[\\s-]*प्रीस्ट", "महापुजारी", "प्रधान\\s*पुजारी")
         ),
 
-        // Characters requested by user
+        // Characters requested by user (case-sensitive for common-noun homonyms like Darkness / Aqua / Wiz / Chris / Eris!)
         entry("Megumin", listOf("Megumin"), listOf("मेगुमिन", "मेगुमीन", "मेगूमिन")),
         entry("Kazuma", listOf("Kazuma"), listOf("काज़ुमा", "काजुमा", "कज़ुमा", "कजुमा")),
-        entry("Darkness", listOf("Darkness"), listOf("डार्कनेस")),
+        entry("Darkness", listOf("Darkness"), listOf("डार्कनेस"), caseSensitive = true),
         entry("Chomusuke", listOf("Chomusuke"), listOf("चोमुसुके", "चोमुसके", "चोमुसूके", "चोमसुके")),
         entry("Mitsurugi", listOf("Mitsurugi"), listOf("मित्सुरुगी", "मित्सुरूगी", "मित्सुरगी")),
         entry("YunYun", listOf("Yun[\\s-]?Yun", "Yunyun"), listOf("युन[\\s-]*युन", "युन्यून", "यूनयून")),
         entry("Vanir", listOf("Vanir"), listOf("वानीर", "वनीर", "वानिर")),
         entry("Zesta", listOf("Zesta"), listOf("ज़ेस्टा", "जेस्टा")),
-        entry("Chris", listOf("Chris"), listOf("क्रिस")),
-        entry("Aqua", listOf("Aqua"), listOf("एक्वा", "अक्वा", "एक्वा़")),
-        entry("Eris", listOf("Eris"), listOf("एरिस", "इरीस")),
-        entry("Wiz", listOf("Wiz"), listOf("विज़", "विज")),
+        entry("Chris", listOf("Chris"), listOf("क्रिस"), caseSensitive = true),
+        entry("Aqua", listOf("Aqua"), listOf("एक्वा", "अक्वा", "एक्वा़"), caseSensitive = true),
+        entry("Eris", listOf("Eris"), listOf("एरिस", "इरीस"), caseSensitive = true),
+        entry("Wiz", listOf("Wiz"), listOf("विज़", "विज"), caseSensitive = true),
 
         // Ranks / Classes / Titles
         entry(
@@ -129,6 +130,9 @@ object HindiGlossaryAndStyle {
         Regex("\\bl'm\\b") to "I'm",
         Regex("\\bl'll\\b") to "I'll",
         Regex("\\bl've\\b") to "I've",
+        // Fix common glued OCR prefixes before character names ("IDarkness" -> "Darkness", "andHey" -> "and... Hey")
+        Regex("(?<![A-Za-z])I(Darkness|Aqua|Kazuma|Megumin|Chris|Wiz|Vanir|Eris)(?![A-Za-z])") to "$1",
+        Regex("(?<![A-Za-z])(and|but|or)(Hey|Wait|Stop|Oh|No|Yes)(?![A-Za-z])") to "$1... $2",
 
         // Common light-novel interjections & slang
         Regex("(?<![A-Za-z])[Ss]igh\\.{2,3}(?![A-Za-z])") to "Ah...",
@@ -507,7 +511,8 @@ object HindiGlossaryAndStyle {
     private fun entry(
         canonical: String,
         englishForms: List<String>,
-        hindiForms: List<String> = emptyList()
+        hindiForms: List<String> = emptyList(),
+        caseSensitive: Boolean = false
     ): GlossaryEntry {
         val pattern = englishForms.joinToString("|") { "(?<![A-Za-z])$it(?![A-Za-z])" }
         val hiRegexes = hindiForms.map { hf ->
@@ -516,8 +521,9 @@ object HindiGlossaryAndStyle {
         }
         return GlossaryEntry(
             canonical = canonical,
-            englishPattern = Regex(pattern, RegexOption.IGNORE_CASE),
-            hindiFallbacks = hiRegexes
+            englishPattern = if (caseSensitive) Regex(pattern) else Regex(pattern, RegexOption.IGNORE_CASE),
+            hindiFallbacks = hiRegexes,
+            preserveInMask = true
         )
     }
 
@@ -526,10 +532,9 @@ object HindiGlossaryAndStyle {
     }
 
     /**
-     * Pre-normalizes English idioms/contractions while letting ALL real names, ranks, and
-     * monster words flow through to ML Kit naturally (NO `XQZ0K` noise tokens!), so ML Kit
-     * preserves 100% accurate Hindi grammar, gender, plurals, and word order across EVERY book.
-     * Protected English spellings are restored afterwards via [hindiFallbacks].
+     * Pre-normalizes English idioms/contractions and shields ALL protected character names,
+     * ranks, and monster terms with clean alphabetic proper-name sentinel tokens (so ML Kit
+     * NEVER translates "Darkness" to "अंधेरा/अंधेरे" or "toad" to "मेंढक" while keeping grammar natural).
      */
     fun maskProtectedTerms(englishInput: String): Pair<String, Map<String, String>> {
         var working = englishInput
@@ -541,8 +546,7 @@ object HindiGlossaryAndStyle {
         var idx = 0
 
         for (entry in glossaryEntries) {
-            // Only mask with a sentinel if an entry has NO Hindi rollback patterns.
-            if (entry.hindiFallbacks.isNotEmpty()) continue
+            if (!entry.preserveInMask) continue
 
             working = entry.englishPattern.replace(working) { match ->
                 val rawMatched = match.value
@@ -611,5 +615,22 @@ object HindiGlossaryAndStyle {
             .replace(Regex("([।?!])([^\\s\"'”’।?!])"), "$1 $2")
             .replace(Regex("\\s+"), " ")
             .trim()
+    }
+
+    /**
+     * Lightweight glossary-only rollback for Cloud AI output: keeps Gemini's natural phrasing
+     * completely untouched while forcing any transliterated protected name/rank/monster back
+     * to its original English spelling.
+     */
+    fun restoreProtectedNamesOnly(cloudHindi: String): String {
+        var out = cloudHindi
+        for (entry in glossaryEntries) {
+            for (hiRx in entry.hindiFallbacks) {
+                if (hiRx.containsMatchIn(out)) {
+                    out = hiRx.replace(out) { entry.canonical }
+                }
+            }
+        }
+        return out
     }
 }

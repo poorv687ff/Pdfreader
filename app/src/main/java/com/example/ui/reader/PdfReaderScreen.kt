@@ -150,6 +150,10 @@ fun PdfReaderScreen(
     var flipSeq by remember { mutableLongStateOf(0L) }
     var externalFlipCmd by remember { mutableStateOf<FlipCommand?>(null) }
 
+    // Hoisted in-place Hindi translation patches keyed by page/spread so Zoom (magnifying glass),
+    // Scrubber, Sound, or Bookmark never erase them — only Save or Pencil reverts to English.
+    val translatedPatchesByKey = remember(book.id) { mutableStateMapOf<String, List<TranslatedPagePatch>>() }
+
     val verticalListState = rememberLazyListState(
         initialFirstVisibleItemIndex = (currentPage - 1).coerceAtLeast(0)
     )
@@ -246,6 +250,7 @@ fun PdfReaderScreen(
     }
 
     fun exitAndSave() {
+        translatedPatchesByKey.clear()
         val pageToSave = if (!isBookMode) {
             bottomMostVisiblePage
         } else if (isLandscape && didFlipInLandscape) {
@@ -446,6 +451,29 @@ fun PdfReaderScreen(
                         }
                     }
 
+                    val vKey = "v_$bottomMostVisiblePage"
+                    val vPatches = translatedPatchesByKey[vKey].orEmpty()
+                    val needVerticalBmp = vPatches.isNotEmpty() || isTextSelectMode || isTranslateSelectMode
+                    val verticalBmp by produceState<Bitmap?>(
+                        initialValue = null,
+                        book.fileName,
+                        bottomMostVisiblePage,
+                        needVerticalBmp
+                    ) {
+                        if (needVerticalBmp) {
+                            value = pdfPageEngine.renderPage(book.fileName, bottomMostVisiblePage, targetWidth = 1080)
+                        }
+                    }
+
+                    if (vPatches.isNotEmpty()) {
+                        TranslatedPatchesOverlay(
+                            patches = vPatches,
+                            leftBitmap = verticalBmp,
+                            rightBitmap = null,
+                            isSpread = false
+                        )
+                    }
+
                     if (isBookmarkVisibleHere) {
                         DraggableBookmarkOverlay(
                             normX = bookmarkX,
@@ -460,9 +488,6 @@ fun PdfReaderScreen(
                     }
 
                     if (isTextSelectMode || isTranslateSelectMode) {
-                        val verticalBmp by produceState<Bitmap?>(initialValue = null, book.fileName, bottomMostVisiblePage) {
-                            value = pdfPageEngine.renderPage(book.fileName, bottomMostVisiblePage, targetWidth = 1080)
-                        }
                         TextSelectionOverlay(
                             fileName = book.fileName,
                             leftPage = bottomMostVisiblePage,
@@ -472,6 +497,11 @@ fun PdfReaderScreen(
                             isSpread = false,
                             pdfPageEngine = pdfPageEngine,
                             mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                            translatedPatches = vPatches,
+                            onTranslatedPatchesChange = { updated ->
+                                if (updated.isEmpty()) translatedPatchesByKey.remove(vKey)
+                                else translatedPatchesByKey[vKey] = updated
+                            },
                             onDoneForTranslate = { selected ->
                                 isTranslateSelectMode = false
                                 quickTranslateSourceText = selected
@@ -537,11 +567,16 @@ fun PdfReaderScreen(
                     ToolbarIconButton(
                         icon = Icons.Rounded.Edit,
                         label = "Select Text",
-                        active = isTextSelectMode,
+                        active = isTextSelectMode || translatedPatchesByKey["v_$bottomMostVisiblePage"].orEmpty().isNotEmpty(),
                         testTag = "reader_select_text_button",
                         onClick = {
-                            isTextSelectMode = !isTextSelectMode
-                            if (isTextSelectMode) {
+                            val vKey = "v_$bottomMostVisiblePage"
+                            val hasPatches = translatedPatchesByKey[vKey].orEmpty().isNotEmpty()
+                            if (isTextSelectMode || hasPatches) {
+                                translatedPatchesByKey.remove(vKey)
+                                isTextSelectMode = false
+                            } else {
+                                isTextSelectMode = true
                                 isTranslateSelectMode = false
                                 showScrubber = false
                             }
@@ -638,6 +673,20 @@ fun PdfReaderScreen(
                         )
                     }
 
+                    val pKey = "p_$currentPage"
+                    val pPatches = translatedPatchesByKey[pKey].orEmpty()
+                    if (pPatches.isNotEmpty()) {
+                        TranslatedPatchesOverlay(
+                            patches = pPatches,
+                            leftBitmap = curPortraitBmp,
+                            rightBitmap = null,
+                            isSpread = false,
+                            zoomScale = zoomScale,
+                            panOffset = panOffset,
+                            isZoomMode = isZoomMode
+                        )
+                    }
+
                     if (isBookmarkVisibleHere) {
                         DraggableBookmarkOverlay(
                             normX = bookmarkX,
@@ -661,6 +710,11 @@ fun PdfReaderScreen(
                             isSpread = false,
                             pdfPageEngine = pdfPageEngine,
                             mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                            translatedPatches = pPatches,
+                            onTranslatedPatchesChange = { updated ->
+                                if (updated.isEmpty()) translatedPatchesByKey.remove(pKey)
+                                else translatedPatchesByKey[pKey] = updated
+                            },
                             onDoneForTranslate = { selected ->
                                 isTranslateSelectMode = false
                                 quickTranslateSourceText = selected
@@ -755,12 +809,22 @@ fun PdfReaderScreen(
                     ToolbarIconButton(
                         icon = Icons.Rounded.Edit,
                         label = "Select Text",
-                        active = isTextSelectMode,
+                        active = isTextSelectMode || translatedPatchesByKey["p_$currentPage"].orEmpty().isNotEmpty(),
                         testTag = "reader_select_text_button",
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            isTextSelectMode = !isTextSelectMode
-                            if (isTextSelectMode) {
+                            val pKey = "p_$currentPage"
+                            val hasPatches = translatedPatchesByKey[pKey].orEmpty().isNotEmpty()
+                            if (isTextSelectMode || hasPatches) {
+                                translatedPatchesByKey.remove(pKey)
+                                isTextSelectMode = false
+                                if (hasPatches && isZoomMode) {
+                                    isZoomMode = false
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                }
+                            } else {
+                                isTextSelectMode = true
                                 isTranslateSelectMode = false
                                 isZoomMode = false
                                 zoomScale = 1f
@@ -867,6 +931,20 @@ fun PdfReaderScreen(
                             )
                         }
 
+                        val lsKey = "ls_${currentSpread.first}_${currentSpread.second}"
+                        val lsPatches = translatedPatchesByKey[lsKey].orEmpty()
+                        if (lsPatches.isNotEmpty()) {
+                            TranslatedPatchesOverlay(
+                                patches = lsPatches,
+                                leftBitmap = curLeftBmp,
+                                rightBitmap = curRightBmp,
+                                isSpread = true,
+                                zoomScale = zoomScale,
+                                panOffset = panOffset,
+                                isZoomMode = isZoomMode
+                            )
+                        }
+
                         if (isBookmarkVisibleHere) {
                             DraggableBookmarkOverlay(
                                 normX = bookmarkX,
@@ -890,6 +968,11 @@ fun PdfReaderScreen(
                                 isSpread = true,
                                 pdfPageEngine = pdfPageEngine,
                                 mode = if (isTranslateSelectMode) TextSelectionMode.TRANSLATE_PAGE else TextSelectionMode.PENCIL,
+                                translatedPatches = lsPatches,
+                                onTranslatedPatchesChange = { updated ->
+                                    if (updated.isEmpty()) translatedPatchesByKey.remove(lsKey)
+                                    else translatedPatchesByKey[lsKey] = updated
+                                },
                                 onDoneForTranslate = { selected ->
                                     isTranslateSelectMode = false
                                     quickTranslateSourceText = selected
@@ -987,12 +1070,23 @@ fun PdfReaderScreen(
                         ToolbarIconButton(
                             icon = Icons.Rounded.Edit,
                             label = "Select Text",
-                            active = isTextSelectMode,
+                            active = isTextSelectMode ||
+                                translatedPatchesByKey["ls_${currentSpread.first}_${currentSpread.second}"].orEmpty().isNotEmpty(),
                             testTag = "reader_select_text_button",
                             modifier = Modifier.weight(1f),
                             onClick = {
-                                isTextSelectMode = !isTextSelectMode
-                                if (isTextSelectMode) {
+                                val lsKey = "ls_${currentSpread.first}_${currentSpread.second}"
+                                val hasPatches = translatedPatchesByKey[lsKey].orEmpty().isNotEmpty()
+                                if (isTextSelectMode || hasPatches) {
+                                    translatedPatchesByKey.remove(lsKey)
+                                    isTextSelectMode = false
+                                    if (hasPatches && isZoomMode) {
+                                        isZoomMode = false
+                                        zoomScale = 1f
+                                        panOffset = Offset.Zero
+                                    }
+                                } else {
+                                    isTextSelectMode = true
                                     isTranslateSelectMode = false
                                     isZoomMode = false
                                     zoomScale = 1f

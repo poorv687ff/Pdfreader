@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.pdf.HindiPdfTranslator
 import com.example.data.pdf.WordMeaningGroup
 import com.example.data.pdf.isSingleWordQuery
+import com.example.ui.components.DraggableScrollStatePillScrollbar
 import kotlinx.coroutines.delay
 
 /**
@@ -90,6 +91,7 @@ fun QuickTranslatePage(
     var englishToHindi by remember { mutableStateOf(true) }
     var translatedText by remember { mutableStateOf("") }
     var usedCloudAi by remember { mutableStateOf<Boolean?>(null) }
+    var fallbackReason by remember { mutableStateOf<String?>(null) }
     var isTranslating by remember { mutableStateOf(false) }
     var meaningGroups by remember { mutableStateOf<List<WordMeaningGroup>>(emptyList()) }
     var isLoadingMeanings by remember { mutableStateOf(false) }
@@ -122,6 +124,7 @@ fun QuickTranslatePage(
         if (trimmed.isEmpty()) {
             translatedText = ""
             usedCloudAi = null
+            fallbackReason = null
             meaningGroups = emptyList()
             isLoadingMeanings = false
             errorMsg = null
@@ -140,15 +143,16 @@ fun QuickTranslatePage(
         result.onSuccess { res ->
             translatedText = res.text
             usedCloudAi = res.usedCloudAi
+            fallbackReason = res.fallbackReason
             errorMsg = null
         }.onFailure { err ->
             errorMsg = err.message ?: "Translation failed."
         }
         isTranslating = false
 
-        if (!outcome?.text.isNullOrBlank() && isSingleWordQuery(trimmed)) {
+        if (outcome != null && outcome.text.isNotBlank() && isSingleWordQuery(trimmed)) {
             isLoadingMeanings = true
-            val alternates = translator.lookupAlternateMeanings(trimmed, outcome!!.text, englishToHindi)
+            val alternates = translator.lookupAlternateMeanings(trimmed, outcome.text, englishToHindi)
             meaningGroups = alternates
             isLoadingMeanings = false
         }
@@ -264,20 +268,30 @@ fun QuickTranslatePage(
         //  - Scrolling the lower Hindi output smoothly scrolls the whole screen down so the
         //    translation fills the viewport while all text stays completely intact!
         val pageScrollState = rememberScrollState()
+        val hasScrollbar = pageScrollState.maxValue > 12
 
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .verticalScroll(pageScrollState)
         ) {
-            // Upper editable source text panel
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF1F222A))
-                    .padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 6.dp)
+                    .fillMaxSize()
+                    .verticalScroll(pageScrollState)
             ) {
+                // Upper editable source text panel
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1F222A))
+                        .padding(
+                            start = 18.dp,
+                            end = if (hasScrollbar) 34.dp else 6.dp,
+                            top = 8.dp,
+                            bottom = 6.dp
+                        )
+                ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top
@@ -371,7 +385,12 @@ fun QuickTranslatePage(
                     .fillMaxWidth()
                     .heightIn(min = 260.dp)
                     .background(Color(0xFF181A20))
-                    .padding(horizontal = 18.dp, vertical = 16.dp)
+                    .padding(
+                        start = 18.dp,
+                        end = if (hasScrollbar) 38.dp else 18.dp,
+                        top = 16.dp,
+                        bottom = 16.dp
+                    )
             ) {
                 when {
                     isTranslating && translatedText.isBlank() -> {
@@ -449,20 +468,38 @@ fun QuickTranslatePage(
                             }
                         }
                         if (usedCloudAi != null) {
+                            val badgeLabel = when {
+                                usedCloudAi == true -> "Cloud AI"
+                                !fallbackReason.isNullOrBlank() -> "Offline • $fallbackReason"
+                                else -> "Offline"
+                            }
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (usedCloudAi == true) Color(0xFF1D3B66) else Color(0xFF2B2F3A),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (usedCloudAi == true) Color(0xFF1D3B66) else Color(0xFF3B2F22),
                                 modifier = Modifier
                                     .padding(bottom = 10.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = usedCloudAi == false && !isTranslating) {
+                                        retryToken++
+                                        Toast.makeText(
+                                            context,
+                                            "Retrying Cloud AI...",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                     .testTag("quick_translate_engine_badge")
                             ) {
-                                Text(
-                                    text = if (usedCloudAi == true) "Cloud AI" else "Offline",
-                                    color = if (usedCloudAi == true) Color(0xFF93C5FD) else Color(0xFFBDC1C6),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = if (usedCloudAi == false) "$badgeLabel  ↻" else badgeLabel,
+                                        color = if (usedCloudAi == true) Color(0xFF93C5FD) else Color(0xFFFCD34D),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                         Text(
@@ -533,8 +570,19 @@ fun QuickTranslatePage(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(64.dp))
             }
+        }
+
+            // Reorder-style chunky draggable sidebar scrollbar for effortless scrolling on long text!
+            DraggableScrollStatePillScrollbar(
+                scrollState = pageScrollState,
+                thumbColor = Color(0xFF8AB4F8),
+                trackColor = Color(0xFF4B5563),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 2.dp)
+            )
         }
     }
 }

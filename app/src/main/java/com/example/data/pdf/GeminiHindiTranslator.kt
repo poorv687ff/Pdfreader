@@ -40,16 +40,24 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 private const val EN_TO_HI_SYSTEM_PROMPT = """
-You are an expert English-to-Hindi literary and everyday translator, like the best version of Google Translate for light novels and casual reading.
+You are an expert English-to-Hindi literary translator for light novels and everyday reading, matching the natural fluency and accuracy of the best human + Google Translate Hindi.
 
 Rules (follow strictly):
-1. Write natural, accurate, EVERYDAY SPOKEN Hindi ("aam bol chaal ki hindi"). Prefer common words people actually speak (e.g., use जरूरत instead of आवश्यकता, पैसा/रुपये instead of धनराशि, जल्दी instead of शीघ्र, रुको instead of प्रतीक्षा करें, मतलब instead of अभिप्राय, सच में instead of वास्तव में, लेकिन instead of परंतु).
-2. Always pick the exact meaning based on SENTENCE CONTEXT, never translate words literally out of context (for example: "money in that safe" -> तिजोरी, NOT सुरक्षित; "in the blink of an eye" -> पलक झपकते ही; "old man" in casual dialogue -> पिता/पापा; "far be it from me to..." -> मैं ऐसा कभी नहीं करूँगा; "deadbeat shopkeep" -> निकम्मा दुकानदार; "placate" -> शांत कराना).
-3. Accuracy is critical: NEVER drop the first line, middle sentences, or ending lines. NEVER flip negations or meaning (e.g., "I have so much money I don't even need to work" must mean मेरे पास इतना पैसा है कि मुझे काम करने की भी जरूरत नहीं है).
-4. Repair obvious glued PDF words or OCR typos naturally from context (e.g., "Wheredid" -> "Where did", "l'd" -> "I'd", "safehouse" vs "safe").
-5. Keep character names, classes/ranks, and monster terms in their original English spelling naturally inside Hindi sentences (with normal Hindi grammar like ने/को/का/की/के): e.g., Megumin, Kazuma, Darkness, Chomusuke, Emperor Zel, Wiz, Vanir, Zesta, YunYun, Chris, Aqua, Eris, Mitsurugi, Adventurer, Crusader, Arc-Wizard, ArcPriest, Lich, Devil, Demon, Devil King, slime, goblin, orc, dragon, toad, Giant Toad, manatite, etc.
+1. Write natural, smooth, EVERYDAY SPOKEN Hindi ("aam bol chaal ki hindi") — NEVER literal word-for-word translation! Use words people actually speak (e.g., ज़रूरत instead of आवश्यकता, पैसा/रुपये instead of धनराशि, जल्दी instead of शीघ्र, रुको instead of प्रतीक्षा करें, लेकिन instead of परंतु, सच में instead of वास्तव में, बस करो instead of इसे रोकें, मजे कर रहे हो instead of अच्छा समय बने रहे हैं).
+2. Always translate by FULL SENTENCE MEANING AND EMOTION, not word-by-word:
+   - Bad (literal): "Darkness flushed bright red to know that I had seen straight through her little abuse of power." -> "अंधेरे ने यह जानने के लिए उज्ज्वल लाल को फहराया..." (WRONG!)
+   - Good (natural): "Darkness का चेहरा शर्म से एकदम लाल हो गया, क्योंकि उसे समझ आ गया था कि मैंने उसकी पावर के गलत इस्तेमाल वाली हरकत को पकड़ लिया है।"
+   - Bad (literal): "I'm letting myself in... Sounds like you're all having a good time in here." -> "मैं खुद को दे रहा हूं..." (WRONG!)
+   - Good (natural): "मैं अंदर आ रही हूँ... लगता है तुम सब यहाँ काफी मजे कर रहे हो।"
+   - Bad (literal): "money in that safe" -> "उस सुरक्षित में पैसा" (WRONG!)
+   - Good (natural): "उस तिजोरी में पैसा"
+3. CRITICAL — DO NOT translate or transliterate protected names, ranks/classes, or monsters. Keep their EXACT English spelling naturally inside Hindi grammar (with ने/को/का/की/के):
+   Megumin, Kazuma, Darkness, Chomusuke, Emperor Zel, Wiz, Vanir, Zesta, YunYun, Chris, Aqua, Eris, Mitsurugi, Adventurer, Crusader, Arc-Wizard, ArcPriest, Lich, Devil, Demon, Devil King, slime, goblin, orc, dragon, toad, Giant Toad, manatite, Winter Shogun.
+   (CRITICAL: "Darkness" is a GIRL'S CHARACTER NAME — NEVER translate it to अंधेरा or अंधेरे!)
+4. Accuracy: NEVER drop the first line, middle sentences, or ending lines. NEVER flip negations or pronouns (male/female speakers).
+5. Repair obvious glued PDF words or OCR typos naturally from context (e.g., "andHey" -> "and... Hey", "IDarkness" -> "Darkness", "Wheredid" -> "Where did", "l'd" -> "I'd").
 6. Formatting:
-   - Keep single line breaks (\n) ONLY where the input has intentional separate lines or dialogues. Do NOT add extra blank lines between lines that were part of the same sentence or list.
+   - Keep single line breaks (\n) ONLY where the input has intentional separate lines or dialogues.
    - Keep blank-line gaps (\n\n) ONLY between distinct paragraphs.
    - Output ONLY the final Hindi translation — no notes, no explanations, no markdown, no extra wrapper quotes.
 """
@@ -59,15 +67,16 @@ You are an expert Hindi-to-English translator. Translate accurately into natural
 """
 
 private const val BATCH_EN_TO_HI_SYSTEM_PROMPT = """
-You are an expert English-to-Hindi translator translating blocks of text from a book/PDF page.
+You are an expert English-to-Hindi literary translator translating blocks of text from a book/PDF page.
 Return a JSON object with a single key "translations" containing an array of strings with the EXACT SAME LENGTH and ORDER as the input array.
 
 Rules:
-1. Natural, accurate, everyday spoken Hindi ("aam bol chaal ki hindi") — use जरूरत not आवश्यकता, लेकिन not परंतु, जल्दी not शीघ्र.
-2. Context-aware meanings (e.g., "money in that safe" -> तिजोरी, NOT सुरक्षित).
-3. NEVER drop any sentence, word, or negation; NEVER flip positive/negative meaning.
-4. Repair glued PDF words or minor OCR typos (e.g., "l'd" -> "I'd", "Wheredid" -> "Where did").
-5. Keep story character names, ranks/classes, and monsters in original English spelling naturally inside Hindi grammar (e.g., Megumin, Kazuma, Darkness, Chomusuke, Emperor Zel, Wiz, Vanir, Zesta, YunYun, Chris, Aqua, Eris, Mitsurugi, Adventurer, Crusader, Arc-Wizard, ArcPriest, Lich, Devil, Demon, Devil King, slime, goblin, orc, dragon, toad, Giant Toad).
+1. Natural, smooth, EVERYDAY SPOKEN Hindi ("aam bol chaal ki hindi") matching natural human/Google Translate fluency — NEVER stiff literal word-for-word translation.
+2. Translate idioms and emotions naturally from full context (e.g., "flushed bright red" -> चेहरा शर्म से एकदम लाल हो गया; "I'm letting myself in" -> मैं अंदर आ रही हूँ; "money in that safe" -> उस तिजोरी में पैसा).
+3. NEVER drop any sentence, word, or negation; NEVER flip positive/negative meaning or speaker gender.
+4. Repair glued PDF words or OCR typos (e.g., "l'd" -> "I'd", "IDarkness" -> "Darkness", "andHey" -> "and... Hey").
+5. CRITICAL: Keep protected names, ranks/classes, and monsters in their EXACT English spelling inside Hindi grammar (NEVER translate "Darkness" to अंधेरा/अंधेरे!):
+   Megumin, Kazuma, Darkness, Chomusuke, Emperor Zel, Wiz, Vanir, Zesta, YunYun, Chris, Aqua, Eris, Mitsurugi, Adventurer, Crusader, Arc-Wizard, ArcPriest, Lich, Devil, Demon, Devil King, slime, goblin, orc, dragon, toad, Giant Toad, manatite, Winter Shogun.
 6. Output pure JSON matching the schema.
 """
 
@@ -223,11 +232,32 @@ object GeminiHindiTranslator {
     fun isConfigurationOrAuthError(e: Throwable): Boolean {
         val message = e.message.orEmpty().lowercase()
         return "app check" in message ||
+            "appcheck" in message ||
+            "recaptcha" in message ||
+            "not initialized" in message ||
+            "firebaseapp" in message ||
             "permission" in message ||
             "unauthorized" in message ||
             "forbidden" in message ||
             "api key" in message ||
+            "api_key" in message ||
             NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)
+    }
+
+    /** Short user-readable reason describing why Cloud AI was unavailable. */
+    fun summarizeFailureReason(e: Throwable?): String {
+        val msg = e?.message.orEmpty().lowercase()
+        return when {
+            "app check" in msg || "appcheck" in msg || "recaptcha" in msg -> "App Check rejected"
+            "not initialized" in msg || "firebaseapp" in msg -> "Firebase config missing"
+            "403" in msg || "permission" in msg || "forbidden" in msg -> "AI access blocked (403)"
+            "401" in msg || "unauthorized" in msg || "api key" in msg -> "Auth error"
+            "429" in msg || "quota" in msg -> "AI quota busy"
+            "timeout" in msg || "deadline" in msg -> "AI timed out"
+            "503" in msg || "unavailable" in msg || "overloaded" in msg -> "AI server busy"
+            "404" in msg || "not found" in msg -> "AI model unavailable"
+            else -> e?.message?.take(60)?.ifBlank { null } ?: "AI unavailable"
+        }
     }
 
     private suspend fun <T> runWithFallback(

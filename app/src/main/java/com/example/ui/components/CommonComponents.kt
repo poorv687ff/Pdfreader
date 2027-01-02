@@ -395,6 +395,108 @@ fun DraggablePillScrollbar(
 }
 
 /**
+ * Reorder-style chunky draggable rounded-pill scrollbar for standard vertically scrolling
+ * Compose screens (backed by [ScrollState]), such as the dedicated Translate page.
+ */
+@Composable
+fun DraggableScrollStatePillScrollbar(
+    scrollState: androidx.compose.foundation.ScrollState,
+    thumbColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf(0f) }
+
+    val canScroll by remember {
+        derivedStateOf { scrollState.maxValue > 12 }
+    }
+    val scrollFraction by remember {
+        derivedStateOf {
+            val max = scrollState.maxValue
+            if (max <= 0) 0f else (scrollState.value.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+    val latestMax by rememberUpdatedState(scrollState.maxValue)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        if (canScroll) {
+            val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(80f)
+            val thumbHeightDp = 52.dp
+            val thumbWidthDp = 18.dp
+            val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+            val scrollableTrackPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+            val displayedFraction = if (isDragging) dragFraction else scrollFraction
+            val thumbTopPx = (scrollableTrackPx * displayedFraction.coerceIn(0f, 1f)).roundToInt()
+
+            fun fractionFromTouchY(yPx: Float): Float {
+                return ((yPx - thumbHeightPx / 2f) / scrollableTrackPx).coerceIn(0f, 1f)
+            }
+
+            fun applyFraction(frac: Float) {
+                val targetPx = (frac.coerceIn(0f, 1f) * latestMax).roundToInt()
+                scope.launch {
+                    scrollState.scrollTo(targetPx)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(36.dp)
+                    .pointerInput(scrollableTrackPx) {
+                        detectTapGestures { offset ->
+                            applyFraction(fractionFromTouchY(offset.y))
+                        }
+                    }
+                    .pointerInput(scrollableTrackPx) {
+                        detectVerticalDragGestures(
+                            onDragStart = { offset ->
+                                isDragging = true
+                                val frac = fractionFromTouchY(offset.y)
+                                dragFraction = frac
+                                applyFraction(frac)
+                            },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                val frac = fractionFromTouchY(change.position.y)
+                                dragFraction = frac
+                                applyFraction(frac)
+                            },
+                            onDragEnd = { isDragging = false },
+                            onDragCancel = { isDragging = false }
+                        )
+                    }
+                    .testTag("translate_pill_scrollbar"),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(12.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(trackColor.copy(alpha = 0.42f))
+                )
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(0, thumbTopPx) }
+                        .size(width = thumbWidthDp, height = thumbHeightDp)
+                        .clip(RoundedCornerShape(50))
+                        .background(thumbColor.copy(alpha = 0.96f))
+                )
+            }
+        }
+    }
+}
+
+/**
  * Floating pill multi-select action bar modeled after the user's screenshot:
  * `[ X ]  [ Add to Folder / Move to My Shelf ]  [ Delete (N) ]`
  * Animates smoothly with fade + slide up.

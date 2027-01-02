@@ -65,7 +65,8 @@ data class WordMeaningGroup(
 
 data class TranslationOutcome(
     val text: String,
-    val usedCloudAi: Boolean
+    val usedCloudAi: Boolean,
+    val fallbackReason: String? = null
 )
 
 fun cleanSingleWordInput(raw: String): String {
@@ -111,7 +112,10 @@ class HindiPdfTranslator(private val context: Context) {
             val network = cm.activeNetwork ?: return false
             val caps = cm.getNetworkCapabilities(network) ?: return false
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
         }.getOrDefault(false)
     }
 
@@ -175,11 +179,16 @@ class HindiPdfTranslator(private val context: Context) {
         if (isOnline()) {
             val cloudResult = GeminiHindiTranslator.translateBatchEnToHi(sources)
             if (cloudResult.isSuccess) {
-                return@withContext cloudResult
+                return@withContext cloudResult.map { list ->
+                    list.map { HindiGlossaryAndStyle.restoreProtectedNamesOnly(it) }
+                }
             }
             val cloudErr = cloudResult.exceptionOrNull()
             if (cloudErr != null && GeminiHindiTranslator.isConfigurationOrAuthError(cloudErr)) {
-                return@withContext Result.failure(cloudErr)
+                Log.e(TAG, "Cloud AI batch auth/config error: ${cloudErr.message}", cloudErr)
+                return@withContext Result.failure(
+                    Exception("Cloud AI: ${GeminiHindiTranslator.summarizeFailureReason(cloudErr)}")
+                )
             }
             Log.w(TAG, "Cloud AI batch unavailable; falling back to offline ML Kit", cloudErr)
         }
@@ -228,17 +237,24 @@ class HindiPdfTranslator(private val context: Context) {
         val cleaned = source.replace("\r\n", "\n").replace('\r', '\n').trim()
         if (cleaned.isEmpty()) return@withContext Result.success(TranslationOutcome("", usedCloudAi = false))
 
-        if (isOnline()) {
+        val onlineNow = isOnline()
+        var cloudFallbackReason: String? = null
+        if (onlineNow) {
             val cloudResult = GeminiHindiTranslator.translate(cleaned, englishToHindi)
             val cloudText = cloudResult.getOrNull()
             if (!cloudText.isNullOrBlank()) {
-                return@withContext Result.success(TranslationOutcome(cloudText, usedCloudAi = true))
+                val safeText = if (englishToHindi) {
+                    HindiGlossaryAndStyle.restoreProtectedNamesOnly(cloudText)
+                } else cloudText
+                return@withContext Result.success(
+                    TranslationOutcome(safeText, usedCloudAi = true, fallbackReason = null)
+                )
             }
             val cloudErr = cloudResult.exceptionOrNull()
-            if (cloudErr != null && GeminiHindiTranslator.isConfigurationOrAuthError(cloudErr)) {
-                return@withContext Result.failure(cloudErr)
-            }
-            Log.w(TAG, "Cloud AI unavailable; falling back to offline ML Kit", cloudErr)
+            cloudFallbackReason = GeminiHindiTranslator.summarizeFailureReason(cloudErr)
+            Log.w(TAG, "Cloud AI unavailable ($cloudFallbackReason); falling back to offline ML Kit", cloudErr)
+        } else {
+            cloudFallbackReason = "No internet detected"
         }
 
         try {
@@ -272,7 +288,13 @@ class HindiPdfTranslator(private val context: Context) {
                     }.joinToString("\n")
                 }
             }
-            Result.success(TranslationOutcome(outParas.joinToString("\n\n"), usedCloudAi = false))
+            Result.success(
+                TranslationOutcome(
+                    text = outParas.joinToString("\n\n"),
+                    usedCloudAi = false,
+                    fallbackReason = cloudFallbackReason
+                )
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
