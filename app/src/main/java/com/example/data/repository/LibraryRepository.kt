@@ -138,6 +138,18 @@ class LibraryRepository(
         pdfBookDao.updateBookmark(bookId, page, x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
     }
 
+    suspend fun applyCloudProgressAndBookmark(
+        bookId: Long,
+        lastPage: Int,
+        lastReadAt: Long,
+        bookmarkPage: Int?,
+        bookmarkX: Float,
+        bookmarkY: Float
+    ) {
+        pdfBookDao.updateReadingProgress(bookId, lastPage.coerceAtLeast(1), lastReadAt)
+        pdfBookDao.updateBookmark(bookId, bookmarkPage, bookmarkX.coerceIn(0f, 1f), bookmarkY.coerceIn(0f, 1f))
+    }
+
     suspend fun insertTranslatedBook(book: PdfBookEntity): Long = withContext(Dispatchers.IO) {
         val nextOrder = pdfBookDao.getMaxOrderUnfiled() + 1
         pdfBookDao.insertBook(book.copy(folderId = null, orderIndex = nextOrder))

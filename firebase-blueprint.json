@@ -1,0 +1,91 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PeroFlip Cloud Sync Schema",
+  "description": "Firestore schema for user-scoped PeroFlip reading progress, bookmarks, and reader preferences.",
+  "definitions": {
+    "UserProfile": {
+      "type": "object",
+      "description": "User profile document stored at /users/{userId}",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": ["string", "null"], "maxLength": 120 },
+        "email": { "type": ["string", "null"], "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt", "updatedAt"],
+      "additionalProperties": false
+    },
+    "BookProgress": {
+      "type": "object",
+      "description": "Synced reading progress and bookmark for a PDF book stored at /users/{userId}/bookProgress/{bookKey}",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "pageCount": { "type": "integer", "minimum": 1, "maximum": 50000 },
+        "lastPage": { "type": "integer", "minimum": 1, "maximum": 50000 },
+        "lastReadAt": { "type": "integer", "minimum": 0 },
+        "bookmarkPage": { "type": ["integer", "null"], "minimum": 1, "maximum": 50000 },
+        "bookmarkX": { "type": "number", "minimum": 0, "maximum": 1 },
+        "bookmarkY": { "type": "number", "minimum": 0, "maximum": 1 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "title",
+        "fileName",
+        "pageCount",
+        "lastPage",
+        "lastReadAt",
+        "bookmarkX",
+        "bookmarkY",
+        "createdAt",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    },
+    "ReaderPreferences": {
+      "type": "object",
+      "description": "Synced reader settings stored at /users/{userId}/preferences/{prefId}",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "dimLightLevel": { "type": "integer", "minimum": -5, "maximum": 5 },
+        "eyeCareLevel": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "readingType": { "type": "string", "enum": ["BOOK", "VERTICAL"] },
+        "themeMode": { "type": "string", "enum": ["LIGHT", "DARK"] },
+        "soundEnabled": { "type": "boolean" },
+        "readerLandscape": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "dimLightLevel",
+        "eyeCareLevel",
+        "readingType",
+        "themeMode",
+        "soundEnabled",
+        "readerLandscape",
+        "createdAt",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "#/definitions/UserProfile",
+      "description": "Authenticated user profile document."
+    },
+    "/users/{userId}/bookProgress/{bookKey}": {
+      "schema": "#/definitions/BookProgress",
+      "description": "Per-book reading progress and single bookmark owned by userId."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": "#/definitions/ReaderPreferences",
+      "description": "Reader settings document owned by userId."
+    }
+  }
+}

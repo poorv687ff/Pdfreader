@@ -46,6 +46,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -54,8 +55,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.configureAppCheck
+import com.example.data.cloud.onGoogleSignInClicked
 import com.example.data.model.ThemeMode
+import kotlinx.coroutines.launch
 import com.example.ui.reader.PdfReaderScreen
 import com.example.ui.screens.FolderDetailScreen
 import com.example.ui.screens.MonochromeTranslateIcon
@@ -76,6 +81,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             FlipShelfApp(viewModel = viewModel)
@@ -103,6 +109,8 @@ fun FlipShelfApp(viewModel: MainViewModel) {
     val isRestoringScreen by viewModel.isRestoringScreen.collectAsStateWithLifecycle()
     val isSettingsOpen by viewModel.isSettingsOpen.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
 
     val isDark = settings.themeMode == ThemeMode.DARK
     val view = LocalView.current
@@ -116,6 +124,7 @@ fun FlipShelfApp(viewModel: MainViewModel) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
+        viewModel.tryAutoGoogleSignIn(context)
         viewModel.messages.collect { msg -> snackbarHostState.showSnackbar(msg) }
     }
 
@@ -359,10 +368,25 @@ fun FlipShelfApp(viewModel: MainViewModel) {
             ) {
                 SettingsScreen(
                     settings = settings,
+                    cloudSyncState = cloudSyncState,
                     onDimLightChange = viewModel::setDimLightLevel,
                     onEyeCareChange = viewModel::setEyeCareLevel,
                     onReadingTypeChange = viewModel::setReadingType,
                     onThemeModeChange = viewModel::setThemeMode,
+                    onGoogleSignInClick = {
+                        scope.launch {
+                            viewModel.setSigningIn(loading = true, error = null)
+                            val result = onGoogleSignInClicked(context)
+                            result.onSuccess { user ->
+                                viewModel.onGoogleSignInSuccess(user)
+                            }.onFailure { e ->
+                                val errorMsg = if (e is GetCredentialCancellationException) null else e.message
+                                viewModel.setSigningIn(loading = false, error = errorMsg)
+                            }
+                        }
+                    },
+                    onSyncNowClick = viewModel::syncNow,
+                    onSignOutClick = { viewModel.signOutGoogle(context) },
                     onBack = viewModel::closeSettings
                 )
             }

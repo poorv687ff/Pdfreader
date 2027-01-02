@@ -35,13 +35,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.BrightnessMedium
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.RemoveRedEye
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -59,13 +66,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.cloud.GoogleSignInButton
 import com.example.data.model.AppSettings
 import com.example.data.model.ReadingType
 import com.example.data.model.ThemeMode
 import com.example.ui.components.ReaderFilterOverlay
 import com.example.ui.theme.LoraSerif
+import com.example.ui.viewmodel.CloudSyncUiState
 import kotlin.math.roundToInt
 
 /**
@@ -82,10 +92,14 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    cloudSyncState: CloudSyncUiState = CloudSyncUiState(),
     onDimLightChange: (Int) -> Unit,
     onEyeCareChange: (Int) -> Unit,
     onReadingTypeChange: (ReadingType) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
+    onGoogleSignInClick: () -> Unit = {},
+    onSyncNowClick: () -> Unit = {},
+    onSignOutClick: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -384,6 +398,129 @@ fun SettingsScreen(
                                     testTag = "theme_dark_button",
                                     modifier = Modifier.weight(1f),
                                     onClick = { onThemeModeChange(ThemeMode.DARK) }
+                                )
+                            }
+                        }
+                    }
+
+                    // 5. CLOUD ACCOUNT & SYNC (Google Sign-In + Firestore)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (cloudSyncState.isSignedIn) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                                    contentDescription = "Cloud sync status",
+                                    tint = if (cloudSyncState.isSignedIn) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Cloud Sync",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (cloudSyncState.isSyncing) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = cloudSyncState.statusText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (cloudSyncState.isSignedIn) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            if (!cloudSyncState.isSignedIn) {
+                                Text(
+                                    text = "Sign in with Google to back up your reading progress, bookmarks, and reader preferences.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                GoogleSignInButton(
+                                    isLoading = cloudSyncState.isSigningIn,
+                                    onClick = onGoogleSignInClick
+                                )
+                            } else {
+                                Text(
+                                    text = cloudSyncState.displayName?.takeIf { it.isNotBlank() } ?: "Google Account",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                cloudSyncState.email?.takeIf { it.isNotBlank() }?.let { email ->
+                                    Text(
+                                        text = email,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = onSyncNowClick,
+                                        enabled = !cloudSyncState.isSyncing,
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("cloud_sync_now_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Sync,
+                                            contentDescription = "Sync now",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Sync Now", style = MaterialTheme.typography.labelLarge)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onSignOutClick,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("google_sign_out_button")
+                                    ) {
+                                        Text("Sign out", style = MaterialTheme.typography.labelLarge)
+                                    }
+                                }
+                            }
+
+                            cloudSyncState.errorMessage?.takeIf { it.isNotBlank() }?.let { error ->
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
                                 )
                             }
                         }

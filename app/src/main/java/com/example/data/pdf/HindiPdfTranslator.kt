@@ -10,6 +10,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -61,6 +63,11 @@ data class WordMeaningGroup(
     val meanings: List<String>
 )
 
+data class TranslationOutcome(
+    val text: String,
+    val usedCloudAi: Boolean
+)
+
 fun cleanSingleWordInput(raw: String): String {
     return raw.trim().trim('"', '\'', '“', '”', '‘', '’', '.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}', '।', '-', '—')
 }
@@ -95,6 +102,17 @@ class HindiPdfTranslator(private val context: Context) {
             .setTargetLanguage(TranslateLanguage.HINDI)
             .build()
         Translation.getClient(options)
+    }
+
+    private fun isOnline(): Boolean {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }.getOrDefault(false)
     }
 
     suspend fun isHindiModelDownloaded(): Boolean = withContext(Dispatchers.IO) {
@@ -154,6 +172,17 @@ class HindiPdfTranslator(private val context: Context) {
      */
     suspend fun translateTexts(sources: List<String>): Result<List<String>> = withContext(Dispatchers.IO) {
         if (sources.isEmpty()) return@withContext Result.success(emptyList())
+        if (isOnline()) {
+            val cloudResult = GeminiHindiTranslator.translateBatchEnToHi(sources)
+            if (cloudResult.isSuccess) {
+                return@withContext cloudResult
+            }
+            val cloudErr = cloudResult.exceptionOrNull()
+            if (cloudErr != null && GeminiHindiTranslator.isConfigurationOrAuthError(cloudErr)) {
+                return@withContext Result.failure(cloudErr)
+            }
+            Log.w(TAG, "Cloud AI batch unavailable; falling back to offline ML Kit", cloudErr)
+        }
         try {
             ensureModelReady()
             val results = sources.map { raw ->
@@ -190,9 +219,28 @@ class HindiPdfTranslator(private val context: Context) {
     suspend fun translateBidirectional(
         source: String,
         englishToHindi: Boolean
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<String> = translateBidirectionalWithMeta(source, englishToHindi).map { it.text }
+
+    suspend fun translateBidirectionalWithMeta(
+        source: String,
+        englishToHindi: Boolean
+    ): Result<TranslationOutcome> = withContext(Dispatchers.IO) {
         val cleaned = source.replace("\r\n", "\n").replace('\r', '\n').trim()
-        if (cleaned.isEmpty()) return@withContext Result.success("")
+        if (cleaned.isEmpty()) return@withContext Result.success(TranslationOutcome("", usedCloudAi = false))
+
+        if (isOnline()) {
+            val cloudResult = GeminiHindiTranslator.translate(cleaned, englishToHindi)
+            val cloudText = cloudResult.getOrNull()
+            if (!cloudText.isNullOrBlank()) {
+                return@withContext Result.success(TranslationOutcome(cloudText, usedCloudAi = true))
+            }
+            val cloudErr = cloudResult.exceptionOrNull()
+            if (cloudErr != null && GeminiHindiTranslator.isConfigurationOrAuthError(cloudErr)) {
+                return@withContext Result.failure(cloudErr)
+            }
+            Log.w(TAG, "Cloud AI unavailable; falling back to offline ML Kit", cloudErr)
+        }
+
         try {
             val activeTranslator = if (englishToHindi) translator else hiToEnTranslator
             val conditions = DownloadConditions.Builder().build()
@@ -202,16 +250,11 @@ class HindiPdfTranslator(private val context: Context) {
                     .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
             }
 
-            // 1) Split on blank lines, then repair broken PDF/OCR splits where a sentence
-            //    clearly continues into the next block (e.g. "He\n\nsays and does...").
             val rawParagraphs = cleaned.split(Regex("\\n\\s*\\n+"))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
             val paragraphs = mergeBrokenParagraphSplits(rawParagraphs)
 
-            // 2) Within each paragraph, keep true standalone short-line lists/dialogues separate
-            //    (joined by single "\n", NO blank line gap), while rejoining wrapped lines inside
-            //    a sentence so ML Kit ALWAYS sees the FULL sentence context (e.g. "money I put in that safe").
             val outParas = paragraphs.map { para ->
                 val rawLines = para.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
                 val logicalChunks = groupWrappedLinesIntoFullSentences(rawLines)
@@ -229,7 +272,7 @@ class HindiPdfTranslator(private val context: Context) {
                     }.joinToString("\n")
                 }
             }
-            Result.success(outParas.joinToString("\n\n"))
+            Result.success(TranslationOutcome(outParas.joinToString("\n\n"), usedCloudAi = false))
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -244,9 +287,8 @@ class HindiPdfTranslator(private val context: Context) {
     }
 
     /**
-     * Probes the on-device ML Kit translation model with compact grammatical frames so a
-     * single-word lookup displays alternate meanings grouped by part of speech (Verb, Noun,
-     * Adjective, Other) — 100% offline with zero hardcoded dictionaries.
+     * Looks up alternate meanings grouped by part of speech using Gemini Cloud AI when online,
+     * falling back to offline ML Kit contextual probes when offline.
      */
     suspend fun lookupAlternateMeanings(
         rawWord: String,
@@ -255,6 +297,22 @@ class HindiPdfTranslator(private val context: Context) {
     ): List<WordMeaningGroup> = withContext(Dispatchers.IO) {
         val word = cleanSingleWordInput(rawWord)
         if (!isSingleWordQuery(word)) return@withContext emptyList()
+
+        if (isOnline()) {
+            val cloudMeanings = GeminiHindiTranslator.lookupAlternateMeanings(
+                word = word,
+                primaryTranslation = primaryTranslation,
+                englishToHindi = englishToHindi
+            )
+            if (cloudMeanings.isSuccess) {
+                return@withContext cloudMeanings.getOrDefault(emptyList())
+            }
+            val err = cloudMeanings.exceptionOrNull()
+            if (err != null && GeminiHindiTranslator.isConfigurationOrAuthError(err)) {
+                Log.e(TAG, "Cloud AI alternate meanings failed with auth/config error", err)
+                return@withContext emptyList()
+            }
+        }
 
         val activeTranslator = if (englishToHindi) translator else hiToEnTranslator
         suspend fun rawTranslate(text: String): String = runCatching {
@@ -482,8 +540,9 @@ class HindiPdfTranslator(private val context: Context) {
                 return@withContext TranslationCheckpointResult.Paused(completedPages)
             }
 
+            val onlineNow = isOnline()
             val alreadyDownloaded = isHindiModelDownloaded()
-            if (!alreadyDownloaded) {
+            if (!onlineNow && !alreadyDownloaded) {
                 val initPct = ((completedPages.toFloat() / totalPages.toFloat()) * 90f).toInt().coerceIn(2, 92)
                 onProgress(
                     completedPages,
@@ -495,6 +554,8 @@ class HindiPdfTranslator(private val context: Context) {
                 val initPct = (4 + (completedPages.toFloat() / totalPages.toFloat()) * 90f).toInt().coerceIn(4, 94)
                 val msg = if (completedPages > 0) {
                     "Resuming from page ${completedPages + 1} of $totalPages..."
+                } else if (onlineNow) {
+                    "Translating \"$sourceTitle\" with Cloud AI..."
                 } else {
                     "Preparing \"$sourceTitle\"..."
                 }
@@ -506,7 +567,9 @@ class HindiPdfTranslator(private val context: Context) {
                 )
             }
 
-            ensureModelReady()
+            if (!onlineNow) {
+                ensureModelReady()
+            }
 
             val sessionStartMs = System.currentTimeMillis()
             var sessionPagesDone = 0
@@ -544,6 +607,10 @@ class HindiPdfTranslator(private val context: Context) {
                         if (!pageBitmap.isRecycled) pageBitmap.recycle()
                         throw ce
                     } catch (e: Exception) {
+                        if (GeminiHindiTranslator.isConfigurationOrAuthError(e)) {
+                            if (!pageBitmap.isRecycled) pageBitmap.recycle()
+                            throw e
+                        }
                         Log.w(TAG, "Page $pageNum translation failed; keeping original page", e)
                     }
                     pageBitmap
@@ -734,9 +801,25 @@ class HindiPdfTranslator(private val context: Context) {
             StyledParagraph(unit, bg, fg, bold)
         }
 
-        // Translate sentence-by-sentence with contraction/negation normalization & casual Hindi smoothing
-        val translatedTexts = styledList.map { styled ->
-            translateParagraphAccurately(styled.unit.text)
+        // Prefer coherent batch Cloud AI translation for the whole page when online;
+        // fall back seamlessly to offline ML Kit when offline or on transient network drop.
+        val sourceList = styledList.map { it.unit.text }
+        val translatedTexts: List<String> = if (isOnline()) {
+            val cloudBatch = GeminiHindiTranslator.translateBatchEnToHi(sourceList)
+            if (cloudBatch.isSuccess) {
+                cloudBatch.getOrThrow()
+            } else {
+                val err = cloudBatch.exceptionOrNull()
+                if (err != null && GeminiHindiTranslator.isConfigurationOrAuthError(err)) {
+                    throw err
+                }
+                Log.w(TAG, "Cloud AI page batch failed; falling back to offline ML Kit", err)
+                ensureModelReady()
+                sourceList.map { translateParagraphAccurately(it) }
+            }
+        } else {
+            ensureModelReady()
+            sourceList.map { translateParagraphAccurately(it) }
         }
 
         val canvas = Canvas(bitmap)

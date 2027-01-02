@@ -89,6 +89,7 @@ fun QuickTranslatePage(
     var sourceText by remember(initialText) { mutableStateOf(initialText) }
     var englishToHindi by remember { mutableStateOf(true) }
     var translatedText by remember { mutableStateOf("") }
+    var usedCloudAi by remember { mutableStateOf<Boolean?>(null) }
     var isTranslating by remember { mutableStateOf(false) }
     var meaningGroups by remember { mutableStateOf<List<WordMeaningGroup>>(emptyList()) }
     var isLoadingMeanings by remember { mutableStateOf(false) }
@@ -120,6 +121,7 @@ fun QuickTranslatePage(
         val trimmed = sourceText.trim()
         if (trimmed.isEmpty()) {
             translatedText = ""
+            usedCloudAi = null
             meaningGroups = emptyList()
             isLoadingMeanings = false
             errorMsg = null
@@ -133,19 +135,20 @@ fun QuickTranslatePage(
         meaningGroups = emptyList()
         isLoadingMeanings = false
         errorMsg = null
-        val result = translator.translateBidirectional(trimmed, englishToHindi)
-        val primary = result.getOrNull()
-        result.onSuccess { hi ->
-            translatedText = hi
+        val result = translator.translateBidirectionalWithMeta(trimmed, englishToHindi)
+        val outcome = result.getOrNull()
+        result.onSuccess { res ->
+            translatedText = res.text
+            usedCloudAi = res.usedCloudAi
             errorMsg = null
         }.onFailure { err ->
             errorMsg = err.message ?: "Translation failed."
         }
         isTranslating = false
 
-        if (!primary.isNullOrBlank() && isSingleWordQuery(trimmed)) {
+        if (!outcome?.text.isNullOrBlank() && isSingleWordQuery(trimmed)) {
             isLoadingMeanings = true
-            val alternates = translator.lookupAlternateMeanings(trimmed, primary, englishToHindi)
+            val alternates = translator.lookupAlternateMeanings(trimmed, outcome!!.text, englishToHindi)
             meaningGroups = alternates
             isLoadingMeanings = false
         }
@@ -442,6 +445,23 @@ fun QuickTranslatePage(
                                     text = "Updating...",
                                     color = Color(0xFF9AA0A6),
                                     fontSize = 12.sp
+                                )
+                            }
+                        }
+                        if (usedCloudAi != null) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (usedCloudAi == true) Color(0xFF1D3B66) else Color(0xFF2B2F3A),
+                                modifier = Modifier
+                                    .padding(bottom = 10.dp)
+                                    .testTag("quick_translate_engine_badge")
+                            ) {
+                                Text(
+                                    text = if (usedCloudAi == true) "Cloud AI" else "Offline",
+                                    color = if (usedCloudAi == true) Color(0xFF93C5FD) else Color(0xFFBDC1C6),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                                 )
                             }
                         }

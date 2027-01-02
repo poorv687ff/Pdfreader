@@ -3,8 +3,15 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.cloud.CloudBookProgress
+import com.example.data.cloud.CloudReaderPreferences
+import com.example.data.cloud.CloudSyncRepository
+import com.example.data.cloud.attemptAutoSignIn
+import com.example.data.cloud.computeBookSyncKey
+import com.example.data.cloud.performGoogleSignOut
 import com.example.data.local.FlipShelfDatabase
 import com.example.data.local.SettingsRepository
 import com.example.data.model.AppSettings
@@ -18,6 +25,10 @@ import com.example.data.pdf.PdfPageEngine
 import com.example.data.pdf.TranslationJob
 import com.example.data.pdf.TranslationJobManager
 import com.example.data.repository.LibraryRepository
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +36,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -42,6 +54,18 @@ data class TransferProgressState(
     val progress: Int = 0
 )
 
+data class CloudSyncUiState(
+    val userId: String? = null,
+    val displayName: String? = null,
+    val email: String? = null,
+    val isSigningIn: Boolean = false,
+    val isSyncing: Boolean = false,
+    val statusText: String = "Not signed in",
+    val errorMessage: String? = null
+) {
+    val isSignedIn: Boolean get() = !userId.isNullOrBlank()
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = FlipShelfDatabase.getInstance(application)
@@ -57,6 +81,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val backupManager = BackupManager(application, pdfPageEngine)
     private val translationJobManager = TranslationJobManager.getInstance(application)
     private val lastScreenPrefs = application.getSharedPreferences("flipshelf_last_screen", Context.MODE_PRIVATE)
+    private val firebaseAuth: FirebaseAuth? = runCatching { FirebaseAuth.getInstance() }.getOrNull()
+    private val cloudSyncRepository = runCatching {
+        firebaseAuth?.let { CloudSyncRepository(application, it) }
+    }.getOrNull()
+    private var progressListenerJob: Job? = null
+    private var prefsListenerJob: Job? = null
+    private var activeCloudUid: String? = null
+    private var authStateListener: FirebaseAuth.AuthStateListener? = null
+    private val _cloudSyncState = MutableStateFlow(CloudSyncUiState())
+    val cloudSyncState: StateFlow<CloudSyncUiState> = _cloudSyncState.asStateFlow()
 
     private val initialSavedTab: MainTab = runCatching {
         MainTab.valueOf(lastScreenPrefs.getString("last_tab", MainTab.MY_BOOKS.name) ?: MainTab.MY_BOOKS.name)
@@ -236,6 +270,231 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         // Automatically resume any pending/interrupted background Hindi PDF translation jobs!
         translationJobManager.resumePendingIfAny()
+
+        // Observe Firebase Auth state; attach Firestore listeners strictly when signed in.
+        firebaseAuth?.let { auth ->
+            val listener = FirebaseAuth.AuthStateListener { currentAuth ->
+                handleAuthUserChanged(currentAuth.currentUser)
+            }
+            authStateListener = listener
+            auth.addAuthStateListener(listener)
+        }
+    }
+
+    private fun handleAuthUserChanged(user: FirebaseUser?) {
+        if (user == null || user.uid.isBlank()) {
+            detachCloudListeners()
+            _cloudSyncState.value = CloudSyncUiState()
+            return
+        }
+        if (activeCloudUid == user.uid) {
+            _cloudSyncState.value = _cloudSyncState.value.copy(
+                userId = user.uid,
+                displayName = user.displayName,
+                email = user.email,
+                isSigningIn = false,
+                errorMessage = null
+            )
+            return
+        }
+        activeCloudUid = user.uid
+        _cloudSyncState.value = CloudSyncUiState(
+            userId = user.uid,
+            displayName = user.displayName,
+            email = user.email,
+            isSigningIn = false,
+            isSyncing = true,
+            statusText = "Syncing..."
+        )
+        attachCloudListeners(user)
+    }
+
+    private fun attachCloudListeners(user: FirebaseUser) {
+        detachCloudListeners()
+        activeCloudUid = user.uid
+        val repo = cloudSyncRepository ?: run {
+            _cloudSyncState.value = _cloudSyncState.value.copy(
+                isSyncing = false,
+                statusText = "Cloud sync unavailable"
+            )
+            return
+        }
+        val uid = user.uid
+
+        viewModelScope.launch {
+            repo.upsertUserProfile(user)
+                .onFailure { e ->
+                    Log.w("CloudSync", "Profile upsert failed: ${e.message}")
+                }
+            val currentBooks = libraryRepository.getAllBooksOnce()
+            val currentSettings = settingsRepository.getSettingsOnce()
+            val booksResult = repo.syncAllBooksProgress(currentBooks)
+            val prefsResult = repo.syncPreferences(currentSettings)
+            if (activeCloudUid == uid) {
+                val failure = booksResult.exceptionOrNull() ?: prefsResult.exceptionOrNull()
+                _cloudSyncState.value = _cloudSyncState.value.copy(
+                    isSyncing = false,
+                    statusText = if (failure == null) "Synced" else "Sync paused",
+                    errorMessage = failure?.message
+                )
+            }
+        }
+
+        progressListenerJob = viewModelScope.launch {
+            repo.observeBookProgress(uid)
+                .catch { e ->
+                    if (e !is CancellationException) {
+                        _cloudSyncState.value = _cloudSyncState.value.copy(
+                            isSyncing = false,
+                            errorMessage = e.message
+                        )
+                    }
+                }
+                .collect { remoteList ->
+                    mergeRemoteBookProgress(remoteList)
+                }
+        }
+
+        prefsListenerJob = viewModelScope.launch {
+            repo.observePreferences(uid)
+                .catch { e ->
+                    if (e !is CancellationException) {
+                        Log.w("CloudSync", "Preferences listener error: ${e.message}")
+                    }
+                }
+                .collect { remotePrefs ->
+                    if (remotePrefs != null) {
+                        applyRemotePreferences(remotePrefs)
+                    }
+                }
+        }
+    }
+
+    private fun detachCloudListeners() {
+        activeCloudUid = null
+        progressListenerJob?.cancel()
+        progressListenerJob = null
+        prefsListenerJob?.cancel()
+        prefsListenerJob = null
+    }
+
+    private suspend fun mergeRemoteBookProgress(remoteList: List<CloudBookProgress>) {
+        if (remoteList.isEmpty()) return
+        val localBooks = libraryRepository.getAllBooksOnce()
+        if (localBooks.isEmpty()) return
+        val byKey = localBooks.associateBy { computeBookSyncKey(it.title, it.pageCount) }
+        val byFile = localBooks.associateBy { it.fileName }
+        for (remote in remoteList) {
+            val local = byKey[remote.id] ?: byFile[remote.fileName] ?: continue
+            if (remote.lastReadAt > local.lastReadAt) {
+                libraryRepository.applyCloudProgressAndBookmark(
+                    bookId = local.id,
+                    lastPage = remote.lastPage.coerceIn(1, local.pageCount.coerceAtLeast(1)),
+                    lastReadAt = remote.lastReadAt,
+                    bookmarkPage = remote.bookmarkPage?.coerceIn(1, local.pageCount.coerceAtLeast(1)),
+                    bookmarkX = remote.bookmarkX.toFloat().coerceIn(0f, 1f),
+                    bookmarkY = remote.bookmarkY.toFloat().coerceIn(0f, 1f)
+                )
+            }
+        }
+    }
+
+    private suspend fun applyRemotePreferences(remote: CloudReaderPreferences) {
+        val current = settingsRepository.getSettingsOnce()
+        val readingType = runCatching { ReadingType.valueOf(remote.readingType) }.getOrDefault(current.readingType)
+        val themeMode = runCatching { ThemeMode.valueOf(remote.themeMode) }.getOrDefault(current.themeMode)
+        val merged = AppSettings(
+            dimLightLevel = remote.dimLightLevel.coerceIn(-5, 5),
+            eyeCareLevel = remote.eyeCareLevel.coerceIn(0, 5),
+            readingType = readingType,
+            themeMode = themeMode,
+            isSoundEnabled = remote.soundEnabled,
+            isReaderLandscape = remote.readerLandscape
+        )
+        if (merged != current) {
+            settingsRepository.applyAll(merged)
+        }
+    }
+
+    fun tryAutoGoogleSignIn(context: Context) {
+        val auth = firebaseAuth ?: return
+        if (auth.currentUser != null) return
+        viewModelScope.launch {
+            attemptAutoSignIn(context, auth)?.let { user ->
+                handleAuthUserChanged(user)
+            }
+        }
+    }
+
+    fun setSigningIn(loading: Boolean, error: String? = null) {
+        _cloudSyncState.value = _cloudSyncState.value.copy(
+            isSigningIn = loading,
+            errorMessage = error
+        )
+    }
+
+    fun onGoogleSignInSuccess(user: FirebaseUser) {
+        handleAuthUserChanged(user)
+        _messages.tryEmit("Signed in as ${user.displayName ?: user.email ?: "Google User"}")
+    }
+
+    fun syncNow() {
+        val repo = cloudSyncRepository ?: return
+        val uid = activeCloudUid ?: return
+        if (uid.isBlank()) return
+        viewModelScope.launch {
+            _cloudSyncState.value = _cloudSyncState.value.copy(
+                isSyncing = true,
+                statusText = "Syncing...",
+                errorMessage = null
+            )
+            val books = libraryRepository.getAllBooksOnce()
+            val prefs = settingsRepository.getSettingsOnce()
+            val booksResult = repo.syncAllBooksProgress(books)
+            val prefsResult = repo.syncPreferences(prefs)
+            val failure = booksResult.exceptionOrNull() ?: prefsResult.exceptionOrNull()
+            _cloudSyncState.value = _cloudSyncState.value.copy(
+                isSyncing = false,
+                statusText = if (failure == null) "Synced" else "Sync failed",
+                errorMessage = failure?.message
+            )
+            _messages.tryEmit(if (failure == null) "Cloud sync complete" else "Cloud sync failed")
+        }
+    }
+
+    fun signOutGoogle(context: Context) {
+        val auth = firebaseAuth ?: return
+        viewModelScope.launch {
+            performGoogleSignOut(context, auth) {
+                detachCloudListeners()
+            }
+            _cloudSyncState.value = CloudSyncUiState()
+            _messages.tryEmit("Signed out")
+        }
+    }
+
+    private fun pushBookToCloudIfSignedIn(bookId: Long) {
+        val repo = cloudSyncRepository ?: return
+        val uid = activeCloudUid ?: return
+        if (uid.isBlank()) return
+        viewModelScope.launch {
+            val book = libraryRepository.getAllBooksOnce().find { it.id == bookId } ?: return@launch
+            repo.syncBookProgress(book).onFailure { e ->
+                Log.w("CloudSync", "Book sync skipped: ${e.message}")
+            }
+        }
+    }
+
+    private fun pushSettingsToCloudIfSignedIn() {
+        val repo = cloudSyncRepository ?: return
+        val uid = activeCloudUid ?: return
+        if (uid.isBlank()) return
+        viewModelScope.launch {
+            val latest = settingsRepository.getSettingsOnce()
+            repo.syncPreferences(latest).onFailure { e ->
+                Log.w("CloudSync", "Prefs sync skipped: ${e.message}")
+            }
+        }
     }
 
     fun selectTab(tab: MainTab) {
@@ -337,12 +596,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             libraryRepository.saveReadingProgress(bookId, page)
+            pushBookToCloudIfSignedIn(bookId)
         }
     }
 
     fun saveBookmark(bookId: Long, page: Int?, x: Float, y: Float) {
         viewModelScope.launch {
             libraryRepository.saveBookmark(bookId, page, x, y)
+            pushBookToCloudIfSignedIn(bookId)
         }
     }
 
@@ -476,27 +737,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Settings
     fun setDimLightLevel(level: Int) {
-        viewModelScope.launch { settingsRepository.setDimLightLevel(level) }
+        viewModelScope.launch {
+            settingsRepository.setDimLightLevel(level)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     fun setEyeCareLevel(level: Int) {
-        viewModelScope.launch { settingsRepository.setEyeCareLevel(level) }
+        viewModelScope.launch {
+            settingsRepository.setEyeCareLevel(level)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     fun setReadingType(type: ReadingType) {
-        viewModelScope.launch { settingsRepository.setReadingType(type) }
+        viewModelScope.launch {
+            settingsRepository.setReadingType(type)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch { settingsRepository.setThemeMode(mode) }
+        viewModelScope.launch {
+            settingsRepository.setThemeMode(mode)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     fun setSoundEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setSoundEnabled(enabled) }
+        viewModelScope.launch {
+            settingsRepository.setSoundEnabled(enabled)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     fun setReaderLandscape(landscape: Boolean) {
-        viewModelScope.launch { settingsRepository.setReaderLandscape(landscape) }
+        viewModelScope.launch {
+            settingsRepository.setReaderLandscape(landscape)
+            pushSettingsToCloudIfSignedIn()
+        }
     }
 
     // Backup / Restore
@@ -572,6 +851,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        authStateListener?.let { listener ->
+            firebaseAuth?.removeAuthStateListener(listener)
+        }
+        detachCloudListeners()
         soundPlayer.release()
         pdfPageEngine.close()
     }

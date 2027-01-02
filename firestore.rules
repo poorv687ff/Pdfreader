@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.userId is string && data.userId == userId && data.userId.size() <= 128
+        && isValidOptionalString(data, 'displayName', 120)
+        && isValidOptionalString(data, 'email', 254)
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBookProgress(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'title', 'fileName', 'pageCount', 'lastPage',
+          'lastReadAt', 'bookmarkX', 'bookmarkY', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'title', 'fileName', 'pageCount', 'lastPage',
+          'lastReadAt', 'bookmarkPage', 'bookmarkX', 'bookmarkY', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255
+        && data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 50000
+        && data.lastPage is int && data.lastPage >= 1 && data.lastPage <= 50000
+        && data.lastReadAt is int && data.lastReadAt >= 0
+        && (!('bookmarkPage' in data) || data.bookmarkPage == null
+            || (data.bookmarkPage is int && data.bookmarkPage >= 1 && data.bookmarkPage <= 50000))
+        && (data.bookmarkX is int || data.bookmarkX is float) && data.bookmarkX >= 0 && data.bookmarkX <= 1
+        && (data.bookmarkY is int || data.bookmarkY is float) && data.bookmarkY >= 0 && data.bookmarkY <= 1
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidReaderPreferences(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'dimLightLevel', 'eyeCareLevel', 'readingType',
+          'themeMode', 'soundEnabled', 'readerLandscape', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'dimLightLevel', 'eyeCareLevel', 'readingType',
+          'themeMode', 'soundEnabled', 'readerLandscape', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId && data.userId.size() <= 128
+        && data.dimLightLevel is int && data.dimLightLevel >= -5 && data.dimLightLevel <= 5
+        && data.eyeCareLevel is int && data.eyeCareLevel >= 0 && data.eyeCareLevel <= 5
+        && data.readingType is string && (data.readingType == 'BOOK' || data.readingType == 'VERTICAL')
+        && data.themeMode is string && (data.themeMode == 'LIGHT' || data.themeMode == 'DARK')
+        && data.soundEnabled is bool
+        && data.readerLandscape is bool
+        && data.createdAt is timestamp && data.createdAt <= request.time
+        && data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId);
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /bookProgress/{bookKey} {
+        allow get: if isValidId(userId) && isValidId(bookKey) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(bookKey) && isOwner(userId)
+          && isValidBookProgress(incoming(), userId);
+        allow update: if isValidId(userId) && isValidId(bookKey) && isOwner(userId)
+          && isValidBookProgress(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'fileName', 'pageCount', 'lastPage',
+            'lastReadAt', 'bookmarkPage', 'bookmarkX', 'bookmarkY', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(bookKey) && isOwner(userId);
+      }
+
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(prefId) && isOwner(userId)
+          && isValidReaderPreferences(incoming(), userId);
+        allow update: if isValidId(userId) && isValidId(prefId) && isOwner(userId)
+          && isValidReaderPreferences(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'dimLightLevel', 'eyeCareLevel', 'readingType',
+            'themeMode', 'soundEnabled', 'readerLandscape', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(prefId) && isOwner(userId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
