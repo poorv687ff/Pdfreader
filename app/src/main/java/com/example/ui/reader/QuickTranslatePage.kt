@@ -51,14 +51,19 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -99,10 +104,32 @@ fun QuickTranslatePage(
     var retryToken by remember { mutableIntStateOf(0) }
     var copiedOutput by remember { mutableStateOf(false) }
     var copiedSource by remember { mutableStateOf(false) }
+    // Read-mode renders lightweight Text so a single swipe glides smoothly across both
+    // English and Hindi without BasicTextField stealing drags or opening the keyboard.
+    var isEditingSource by remember(initialText) { mutableStateOf(initialText.isBlank()) }
+    val sourceFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     val isSingleWord = remember(sourceText) { isSingleWordQuery(sourceText) }
 
-    BackHandler(onBack = onBack)
+    LaunchedEffect(isEditingSource) {
+        if (isEditingSource) {
+            delay(40L)
+            runCatching { sourceFocusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+    }
+
+    BackHandler(
+        onBack = {
+            if (isEditingSource && sourceText.isNotBlank()) {
+                isEditingSource = false
+                keyboardController?.hide()
+            } else {
+                onBack()
+            }
+        }
+    )
 
     LaunchedEffect(copiedOutput) {
         if (copiedOutput) {
@@ -186,7 +213,7 @@ fun QuickTranslatePage(
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val event = awaitPointerEvent(PointerEventPass.Final)
                         event.changes.forEach { it.consume() }
                     }
                 }
@@ -268,7 +295,6 @@ fun QuickTranslatePage(
         //  - Scrolling the lower Hindi output smoothly scrolls the whole screen down so the
         //    translation fills the viewport while all text stays completely intact!
         val pageScrollState = rememberScrollState()
-        val hasScrollbar = pageScrollState.maxValue > 12
 
         Box(
             modifier = Modifier
@@ -280,118 +306,174 @@ fun QuickTranslatePage(
                     .fillMaxSize()
                     .verticalScroll(pageScrollState)
             ) {
-                // Upper editable source text panel
+                // Upper source text panel: lightweight Text in reading mode for silky single-swipe
+                // scrolling; tap anywhere (or Edit icon) to open BasicTextField and edit freely.
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xFF1F222A))
                         .padding(
                             start = 18.dp,
-                            end = if (hasScrollbar) 34.dp else 6.dp,
+                            end = 26.dp,
                             top = 8.dp,
                             bottom = 6.dp
                         )
                 ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 112.dp)
+                                .padding(top = 6.dp, end = 4.dp)
+                        ) {
+                            if (isEditingSource || sourceText.isEmpty()) {
+                                if (sourceText.isEmpty()) {
+                                    Text(
+                                        text = if (englishToHindi) "Type or paste English text..." else "Hindi text type ya paste karein...",
+                                        color = Color(0xFF80868B),
+                                        fontSize = 21.sp,
+                                        lineHeight = 29.sp
+                                    )
+                                }
+                                BasicTextField(
+                                    value = sourceText,
+                                    onValueChange = { sourceText = it },
+                                    textStyle = TextStyle(
+                                        color = Color(0xFFE8EAED),
+                                        fontSize = 21.sp,
+                                        lineHeight = 29.sp,
+                                        fontWeight = FontWeight.Normal
+                                    ),
+                                    cursorBrush = SolidColor(Color(0xFF8AB4F8)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 112.dp)
+                                        .focusRequester(sourceFocusRequester)
+                                        .testTag("quick_translate_input_field")
+                                )
+                            } else {
+                                Text(
+                                    text = sourceText,
+                                    color = Color(0xFFE8EAED),
+                                    fontSize = 21.sp,
+                                    lineHeight = 29.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            isEditingSource = true
+                                        }
+                                        .testTag("quick_translate_input_text")
+                                )
+                            }
+                        }
+
+                        if (sourceText.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    sourceText = ""
+                                    isEditingSource = true
+                                },
+                                modifier = Modifier.testTag("quick_translate_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear text",
+                                    tint = Color(0xFF9AA0A6),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 128.dp)
-                            .padding(top = 6.dp, end = 4.dp)
+                            .fillMaxWidth()
+                            .padding(end = 2.dp, top = 2.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (sourceText.isEmpty()) {
-                            Text(
-                                text = if (englishToHindi) "Type or paste English text..." else "Hindi text type ya paste karein...",
-                                color = Color(0xFF80868B),
-                                fontSize = 21.sp,
-                                lineHeight = 29.sp
-                            )
-                        }
-                        BasicTextField(
-                            value = sourceText,
-                            onValueChange = { sourceText = it },
-                            textStyle = TextStyle(
-                                color = Color(0xFFE8EAED),
-                                fontSize = 21.sp,
-                                lineHeight = 29.sp,
-                                fontWeight = FontWeight.Normal
-                            ),
-                            cursorBrush = SolidColor(Color(0xFF8AB4F8)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 128.dp)
-                                .testTag("quick_translate_input_field")
-                        )
-                    }
-
-                    if (sourceText.isNotEmpty()) {
-                        IconButton(
-                            onClick = { sourceText = "" },
-                            modifier = Modifier.testTag("quick_translate_clear_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Clear text",
-                                tint = Color(0xFF9AA0A6),
-                                modifier = Modifier.size(22.dp)
-                            )
+                            IconButton(
+                                onClick = {
+                                    pasteFromClipboard()
+                                    isEditingSource = false
+                                    keyboardController?.hide()
+                                },
+                                modifier = Modifier.testTag("quick_translate_paste_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = "Paste text",
+                                    tint = Color(0xFFBDC1C6),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        } else {
+                            if (isEditingSource) {
+                                IconButton(
+                                    onClick = {
+                                        isEditingSource = false
+                                        keyboardController?.hide()
+                                    },
+                                    modifier = Modifier.testTag("quick_translate_done_edit_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Done editing text",
+                                        tint = Color(0xFF8AB4F8),
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = { isEditingSource = true },
+                                    modifier = Modifier.testTag("quick_translate_edit_source_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = "Edit source text",
+                                        tint = Color(0xFFBDC1C6),
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { copyToClipboard("Source Text", sourceText, isOutput = false) },
+                                modifier = Modifier.testTag("quick_translate_copy_source_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedSource) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy source text",
+                                    tint = if (copiedSource) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
 
-                Row(
+                HorizontalDivider(color = Color(0xFF343844), thickness = 1.dp)
+
+                // Lower translated output panel (expands freely and scrolls the whole page smoothly!)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(end = 8.dp, top = 2.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
+                        .heightIn(min = 260.dp)
+                        .background(Color(0xFF181A20))
+                        .padding(
+                            start = 18.dp,
+                            end = 28.dp,
+                            top = 16.dp,
+                            bottom = 16.dp
+                        )
                 ) {
-                    if (sourceText.isEmpty()) {
-                        IconButton(
-                            onClick = ::pasteFromClipboard,
-                            modifier = Modifier.testTag("quick_translate_paste_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = "Paste text",
-                                tint = Color(0xFFBDC1C6),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    } else {
-                        IconButton(
-                            onClick = { copyToClipboard("Source Text", sourceText, isOutput = false) },
-                            modifier = Modifier.testTag("quick_translate_copy_source_button")
-                        ) {
-                            Icon(
-                                imageVector = if (copiedSource) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy source text",
-                                tint = if (copiedSource) Color(0xFF4ADE80) else Color(0xFFBDC1C6),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(color = Color(0xFF343844), thickness = 1.dp)
-
-            // Lower translated output panel (expands freely and scrolls the whole page smoothly!)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 260.dp)
-                    .background(Color(0xFF181A20))
-                    .padding(
-                        start = 18.dp,
-                        end = if (hasScrollbar) 38.dp else 18.dp,
-                        top = 16.dp,
-                        bottom = 16.dp
-                    )
-            ) {
                 when {
                     isTranslating && translatedText.isBlank() -> {
                         Row(
@@ -481,9 +563,14 @@ fun QuickTranslatePage(
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable(enabled = usedCloudAi == false && !isTranslating) {
                                         retryToken++
+                                        val toastText = if (fallbackReason == "Firebase config missing") {
+                                            "APK needs app/google-services.json in GitHub build"
+                                        } else {
+                                            "Retrying Cloud AI..."
+                                        }
                                         Toast.makeText(
                                             context,
-                                            "Retrying Cloud AI...",
+                                            toastText,
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -574,14 +661,12 @@ fun QuickTranslatePage(
             }
         }
 
-            // Reorder-style chunky draggable sidebar scrollbar for effortless scrolling on long text!
+            // Reorder-style chunky draggable sidebar scrollbar (48dp touch strip + systemGestureExclusion)
             DraggableScrollStatePillScrollbar(
                 scrollState = pageScrollState,
                 thumbColor = Color(0xFF8AB4F8),
                 trackColor = Color(0xFF4B5563),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 2.dp)
+                modifier = Modifier.align(Alignment.CenterEnd)
             )
         }
     }

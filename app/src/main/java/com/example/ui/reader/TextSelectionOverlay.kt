@@ -3,10 +3,12 @@ package com.example.ui.reader
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -419,6 +422,12 @@ fun TextSelectionOverlay(
         onClose()
     }
 
+    fun openSelectedInGoogleTranslate() {
+        val text = formatSelectedAsParagraphs()
+        if (text.isBlank()) return
+        openInGoogleTranslate(context, text)
+    }
+
     fun translateSelectedInPlace() {
         if (selectedBlocks.isEmpty() || isTranslating) return
         val toTranslate = selectedBlocks.toList()
@@ -754,7 +763,7 @@ fun TextSelectionOverlay(
         }
 
         // Bottom floating bar:
-        //  - PENCIL mode: [ Copy ] [ Translate ] [ Clear ]
+        //  - PENCIL mode: [ Copy ] [ Google Translate ] [ Clear ]
         //  - TRANSLATE_PAGE mode: [ Done ] [ Cancel ]
         val showBottomBar = !isLoading && blocks.isNotEmpty() && !isCleanTranslatedView
         if (showBottomBar) {
@@ -764,13 +773,13 @@ fun TextSelectionOverlay(
                 shadowElevation = 12.dp,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp)
+                    .padding(start = 10.dp, end = 10.dp, bottom = 14.dp)
                     .border(1.dp, Color(0xFF60A5FA).copy(alpha = 0.4f), RoundedCornerShape(24.dp))
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     if (mode == TextSelectionMode.TRANSLATE_PAGE) {
                         val canProceed = selectedText.isNotEmpty()
@@ -856,40 +865,34 @@ fun TextSelectionOverlay(
                             }
                         }
 
-                        val canTranslate = selectedText.isNotEmpty() && !isTranslating
+                        val canOpenTranslate = selectedText.isNotEmpty()
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = if (canTranslate) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
+                            color = if (canOpenTranslate) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(18.dp))
-                                .clickable(enabled = canTranslate, onClick = ::translateSelectedInPlace)
-                                .testTag("text_select_translate_button")
+                                .clickable(enabled = canOpenTranslate, onClick = ::openSelectedInGoogleTranslate)
+                                .testTag("text_select_google_translate_button")
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (isTranslating) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = MonochromeTranslateIcon,
-                                        contentDescription = "Translate selected text to Hindi",
-                                        tint = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "Open selected text in Google Translate (English to Hindi)",
+                                    tint = if (canOpenTranslate) Color.White else Color.White.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(17.dp)
+                                )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Translate",
-                                    color = if (canTranslate) Color.White else Color.White.copy(alpha = 0.45f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
+                                    text = "Google Translate",
+                                    color = if (canOpenTranslate) Color.White else Color.White.copy(alpha = 0.45f),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -909,14 +912,16 @@ fun TextSelectionOverlay(
                                     .testTag("text_select_clear_button")
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
                                         text = "Clear",
                                         color = Color(0xFF93C5FD),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -926,4 +931,50 @@ fun TextSelectionOverlay(
             }
         }
     }
+}
+
+/**
+ * Opens Google Translate pre-filled with English -> Hindi and [rawText].
+ * Uses the Google Translate app deep link first, then ACTION_PROCESS_TEXT, then browser URL.
+ */
+private fun openInGoogleTranslate(context: Context, rawText: String) {
+    val text = rawText.trim()
+    if (text.isEmpty()) return
+
+    val translateUri = Uri.Builder()
+        .scheme("https")
+        .authority("translate.google.com")
+        .appendQueryParameter("sl", "en")
+        .appendQueryParameter("tl", "hi")
+        .appendQueryParameter("text", text)
+        .appendQueryParameter("op", "translate")
+        .build()
+
+    // 1. Official Google Translate app deep link (opens directly with English -> Hindi pre-filled)
+    val appDeepLink = Intent(Intent.ACTION_VIEW, translateUri).apply {
+        setPackage("com.google.android.apps.translate")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (runCatching { context.startActivity(appDeepLink) }.isSuccess) return
+
+    // 2. Fallback to Google Translate ACTION_PROCESS_TEXT (handles very long text cleanly)
+    val processTextIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+        type = "text/plain"
+        setPackage("com.google.android.apps.translate")
+        putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+        putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (runCatching { context.startActivity(processTextIntent) }.isSuccess) return
+
+    // 3. Fallback to Google Translate web page in default browser
+    val browserIntent = Intent(Intent.ACTION_VIEW, translateUri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (runCatching { context.startActivity(browserIntent) }.isSuccess) return
+
+    // 4. Last-resort fallback: copy text to clipboard
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cm.setPrimaryClip(ClipData.newPlainText("Selected PDF Text", text))
+    Toast.makeText(context, "Google Translate not found — text copied!", Toast.LENGTH_SHORT).show()
 }

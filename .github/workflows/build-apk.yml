@@ -46,7 +46,7 @@ jobs:
           elif [ -f app/google-services.json ]; then
             echo "Found app/google-services.json in repository."
           else
-            echo "::warning::app/google-services.json not found; APK will still build cleanly without compile failure."
+            echo "::warning::app/google-services.json not found! Add app/google-services.json or set the GOOGLE_SERVICES_JSON_BASE64 repository secret, otherwise Cloud AI will show 'Firebase config missing' and fall back to Offline."
           fi
 
       - name: Prepare release signing keystore

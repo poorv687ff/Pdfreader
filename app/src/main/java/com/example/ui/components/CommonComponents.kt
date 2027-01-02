@@ -63,11 +63,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.input.pointer.pointerInput
@@ -76,6 +79,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.ui.theme.EyeCareDeepTint
 import com.example.ui.theme.EyeCareWarmBase
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -409,6 +413,7 @@ fun DraggableScrollStatePillScrollbar(
     val density = LocalDensity.current
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(0f) }
+    var activeScrollJob by remember { mutableStateOf<Job?>(null) }
 
     val canScroll by remember {
         derivedStateOf { scrollState.maxValue > 12 }
@@ -424,13 +429,13 @@ fun DraggableScrollStatePillScrollbar(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxHeight()
-            .padding(vertical = 12.dp),
-        contentAlignment = Alignment.TopCenter
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.TopEnd
     ) {
         if (canScroll) {
             val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(80f)
-            val thumbHeightDp = 52.dp
-            val thumbWidthDp = 18.dp
+            val thumbHeightDp = 60.dp
+            val thumbWidthDp = 14.dp
             val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
             val scrollableTrackPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
             val displayedFraction = if (isDragging) dragFraction else scrollFraction
@@ -441,8 +446,11 @@ fun DraggableScrollStatePillScrollbar(
             }
 
             fun applyFraction(frac: Float) {
-                val targetPx = (frac.coerceIn(0f, 1f) * latestMax).roundToInt()
-                scope.launch {
+                val maxVal = latestMax
+                if (maxVal <= 0) return
+                val targetPx = (frac.coerceIn(0f, 1f) * maxVal).roundToInt()
+                activeScrollJob?.cancel()
+                activeScrollJob = scope.launch {
                     scrollState.scrollTo(targetPx)
                 }
             }
@@ -450,46 +458,52 @@ fun DraggableScrollStatePillScrollbar(
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
-                    .width(36.dp)
+                    .width(48.dp)
+                    .systemGestureExclusion()
                     .pointerInput(scrollableTrackPx) {
-                        detectTapGestures { offset ->
-                            applyFraction(fractionFromTouchY(offset.y))
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            isDragging = true
+                            val startFrac = fractionFromTouchY(down.position.y)
+                            dragFraction = startFrac
+                            applyFraction(startFrac)
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                if (change == null || !change.pressed) {
+                                    isDragging = false
+                                    break
+                                }
+                                change.consume()
+                                val nextFrac = fractionFromTouchY(change.position.y)
+                                dragFraction = nextFrac
+                                applyFraction(nextFrac)
+                            }
                         }
                     }
-                    .pointerInput(scrollableTrackPx) {
-                        detectVerticalDragGestures(
-                            onDragStart = { offset ->
-                                isDragging = true
-                                val frac = fractionFromTouchY(offset.y)
-                                dragFraction = frac
-                                applyFraction(frac)
-                            },
-                            onVerticalDrag = { change, _ ->
-                                change.consume()
-                                val frac = fractionFromTouchY(change.position.y)
-                                dragFraction = frac
-                                applyFraction(frac)
-                            },
-                            onDragEnd = { isDragging = false },
-                            onDragCancel = { isDragging = false }
-                        )
-                    }
                     .testTag("translate_pill_scrollbar"),
-                contentAlignment = Alignment.TopCenter
+                contentAlignment = Alignment.TopEnd
             ) {
+                // Visual slim guide track docked near the right edge inside the generous 48dp touch strip
                 Box(
                     modifier = Modifier
-                        .width(12.dp)
+                        .padding(end = 6.dp)
+                        .width(thumbWidthDp)
                         .fillMaxHeight()
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(50))
                         .background(trackColor.copy(alpha = 0.42f))
                 )
+                // Chunky rounded pill thumb locked 1:1 to finger position
                 Box(
                     modifier = Modifier
+                        .padding(end = 6.dp)
                         .offset { IntOffset(0, thumbTopPx) }
                         .size(width = thumbWidthDp, height = thumbHeightDp)
                         .clip(RoundedCornerShape(50))
-                        .background(thumbColor.copy(alpha = 0.96f))
+                        .background(thumbColor.copy(alpha = if (isDragging) 1.0f else 0.94f))
                 )
             }
         }
